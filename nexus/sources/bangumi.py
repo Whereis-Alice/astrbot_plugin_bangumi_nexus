@@ -546,11 +546,19 @@ class BangumiSource:
 
         try:
             raw = await page(0)
-            if recent and isinstance(raw, dict):
+            if recent:
+                if not isinstance(raw, dict) or not isinstance(raw.get("data"), list):
+                    raise ValueError("没有取得正片分集列表")
                 total = int(raw.get("total") or 0)
                 count = len(raw.get("data") or [])
                 if total > count and count > 0:
                     raw = await page(total - count)
+                if total and (
+                    not isinstance(raw, dict)
+                    or not isinstance(raw.get("data"), list)
+                    or not raw["data"]
+                ):
+                    raise ValueError("正片分集列表不完整")
         except FetchError:
             if recent:
                 raise

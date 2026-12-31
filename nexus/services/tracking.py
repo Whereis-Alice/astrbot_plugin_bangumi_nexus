@@ -128,6 +128,7 @@ class Tracking:
         self.deps = deps
         self._gate = asyncio.Semaphore(min(4, deps.conf.max_concurrency))
         self._cached: dict[int, tuple[float, list[Showing]]] = {}
+        self._retry_at: dict[int, datetime] = {}
         self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def series(self, sid: int, *, force: bool = False) -> list[Showing] | None:
@@ -136,8 +137,12 @@ class Tracking:
             if cached and cached[0] > time.monotonic() and not force:
                 return cached[1]
             try:
+                # 单次请求默认允许 20 秒。外层还要给连接等待、长篇分页和短暂重试留时间。
+                conf = self.deps.conf
+                budget = conf.http_timeout_seconds * (1 + min(conf.http_max_retries, 1)) + 5
                 episodes = await asyncio.wait_for(
-                    self.deps.hub.bangumi.episodes(sid, recent=True), timeout=16
+                    self.deps.hub.bangumi.episodes(sid, recent=True),
+                    timeout=min(130, max(30, budget)),
                 )
             except Exception as error:  # noqa: BLE001
                 self.deps.activity.warn(
@@ -158,12 +163,19 @@ class Tracking:
 
     async def prime(self, watch: WatchItem) -> None:
         episodes = await self.series(watch.subject_id)
-        if episodes is not None:
-            await self.deps.store.atomic(
-                lambda conn: _advance(conn, watch, episodes, datetime.now(CST))
-            )
+        if episodes is None:
+            self._retry_at.setdefault(watch.subject_id, datetime.now(CST) + timedelta(minutes=2))
+            return
+        await self.deps.store.atomic(
+            lambda conn: _advance(conn, watch, episodes, datetime.now(CST))
+        )
 
-    async def poll(self, now: datetime, notifier: Any, *, force: bool = False) -> int:
+    def retry_due(self, now: datetime) -> bool:
+        return any(moment <= now for moment in self._retry_at.values())
+
+    async def poll(
+        self, now: datetime, notifier: Any, *, force: bool = False, retry_only: bool = False
+    ) -> int:
         store = self.deps.store
         watches = await store.list_watch(status="watching")
         by_id = defaultdict(list)
@@ -171,13 +183,25 @@ class Tracking:
             if watch.subject_id:
                 by_id[watch.subject_id].append(watch)
 
+        # 同一条目只补查一次。若仍不可用，等下次正常轮询；退追或换季的群不再参与。
+        for sid in self._retry_at.keys() - by_id.keys():
+            self._retry_at.pop(sid, None)
+        wanted = (
+            [sid for sid, at in self._retry_at.items() if at <= now] if retry_only else list(by_id)
+        )
+
         async def check(sid: int) -> None:
             entries = await self.series(sid, force=force)
             if entries is None:
+                if retry_only:
+                    self._retry_at.pop(sid, None)
+                else:
+                    self._retry_at[sid] = now + timedelta(minutes=2)
                 return
             await store.atomic(lambda c: [_advance(c, w, entries, now) for w in by_id[sid]])
+            self._retry_at.pop(sid, None)
 
-        await asyncio.gather(*(check(i) for i in by_id))
+        await asyncio.gather(*(check(i) for i in wanted))
         return await drain(self.deps, notifier, channel="watch")
 
     async def sequels(self, now: datetime) -> None:

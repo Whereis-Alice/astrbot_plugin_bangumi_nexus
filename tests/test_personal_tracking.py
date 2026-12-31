@@ -249,3 +249,73 @@ async def test_public_collection_progress_required():
     )
     with pytest.raises(ValueError, match="已看集数"):
         await BangumiSource(http).public_collections("uno")
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_only_failed_series_gets_one_recheck_across_groups(flow, recovers):
+    now = datetime(2027, 1, 4, 12, 0, tzinfo=CST)
+    for group in [flow.a, flow.b]:
+        await flow.db.upsert_watch(WatchItem(0, group, 101, "慢响应"))
+    await flow.db.upsert_watch(WatchItem(0, flow.a, 102, "正常"))
+    hits = []
+
+    async def lookup(sid, **kwargs):
+        hits.append(sid)
+        if sid == 101 and (hits.count(sid) == 1 or not recovers):
+            raise TimeoutError
+        return [Episode(1, 1, airdate="2027-01-02")]
+
+    flow.h.bangumi.episodes.side_effect = lookup
+    assert await flow.t.poll(now, flow.n) == 0
+    assert sorted(hits) == [101, 102]
+    assert len(await flow.db.query("select * from air_baseline")) == 1
+    assert not flow.t.retry_due(now + timedelta(minutes=1))
+    late = now + timedelta(minutes=2)
+    assert flow.t.retry_due(late)
+    flow.s._next_watch = now + timedelta(minutes=30)
+    flow.d.conf = replace(flow.d.conf, rss_enabled=False, push_enabled=False)
+    await flow.s._tick(late, now)
+    await flow.s._jobs["airing"]
+    assert hits.count(101) == 2 and hits.count(102) == 1
+    assert not flow.t.retry_due(now + timedelta(minutes=18))
+    assert len(await flow.db.query("SELECT * FROM air_baseline")) == (3 if recovers else 1)
+    assert flow.s._next_watch == now + timedelta(minutes=30)
+    flow.send.assert_not_called()
+
+
+async def test_retry_does_not_fetch_unfollowed_show(flow):
+    now = datetime.now(CST)
+    await flow.db.upsert_watch(WatchItem(0, flow.a, 101, "旧作品"))
+    flow.h.bangumi.episodes.side_effect = TimeoutError
+    await flow.t.poll(now, flow.n)
+    await flow.db.execute("DELETE FROM watchlist")
+    await flow.t.poll(now + timedelta(minutes=3), flow.n, retry_only=True)
+    flow.h.bangumi.episodes.assert_awaited_once()
+    assert not flow.t.retry_due(now + timedelta(minutes=4))
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ({"error": "offline"}, None),
+        ({"total": 3, "data": []}, None),
+        ({"total": 200, "data": [{"id": 2}]}, {"data": []}),
+    ],
+)
+async def test_recent_malformed_page_never_starts_baseline(first, second):
+    api = BangumiSource(SimpleNamespace(fetch_json=AsyncMock(side_effect=[first, second])))
+    with pytest.raises(ValueError, match="分集"):
+        await api.episodes(101, recent=True)
+
+
+async def test_timed_out_auto_sync_marks_unchanged_weekly_snapshot(flow, monkeypatch):
+    m = "main:long"
+    flow.h.bangumi.public_collections.return_value = [row(7)]
+    await flow.p.bind(m, "uno")
+    await flow.db.execute("UPDATE personal_accounts SET synced=0 WHERE member=?", (m,))
+    monkeypatch.setattr(flow.p, "sync", AsyncMock(side_effect=TimeoutError))
+    now = datetime.now(CST)
+    await flow.p.tick(now, flow.n)
+    assert "同步超时" in (await flow.p.account(m))["error"]
+    assert (await flow.p.records(m))[0]["progress"] == 7
+    assert "上次成功同步" in (await flow.p.report(m, now)).lines[-1]

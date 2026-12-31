@@ -161,6 +161,8 @@ class Scheduler:
         if conf.watch_updates_enabled and (not self._next_watch or now >= self._next_watch):
             self._next_watch = now + timedelta(minutes=conf.watch_interval_minutes)
             self._launch("airing", lambda: self.tracking.poll(now, self._notifier))
+        elif conf.watch_updates_enabled and self.tracking.retry_due(now):
+            self._launch("airing", lambda: self.tracking.poll(now, self._notifier, retry_only=True))
         if conf.sequel_enabled and (not self._next_sequel or now >= self._next_sequel):
             self._next_sequel = now + timedelta(hours=24)
             self._launch("sequel", lambda: self.tracking.sequels(now))

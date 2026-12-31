@@ -496,7 +496,12 @@ class PersonalService:
                 async with gate:
                     try:
                         await asyncio.wait_for(self.sync(member), timeout=75)
-                    except (ValueError, asyncio.TimeoutError):
+                    except (ValueError, asyncio.TimeoutError) as error:
+                        if isinstance(error, asyncio.TimeoutError):
+                            await store.execute(
+                                "UPDATE personal_accounts SET error=? WHERE member=?",
+                                ("同步超时", member),
+                            )
                         self._retry_after[member] = now.timestamp() + 1800
                         self.deps.activity.warn("personal", "个人同步未完成，已保留上次结果")
 

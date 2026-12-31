@@ -1,8 +1,6 @@
 """卡片的 HTML 模板。
 
-一份骨架 + 一份 CSS + 六套主题变量，拼出八种卡片版式。这样做而不是每个主题写一
-套模板，是因为「版式 × 主题」会指数爆炸；把配色全部收敛成 CSS 自定义属性之后，
-新增主题不需要动这里一行。
+旧主题沿用经典版面，新增主题按 editions 模块组织页眉、内容区和页脚。
 
 所有构造器都是纯函数：吃 models 里的 dataclass，吐字符串，不做 IO、不碰配置对象。
 真正决定「用哪个渲染后端」的逻辑住在 「engine.py」。
@@ -29,6 +27,7 @@ from ..models import (
     Subject,
     WatchItem,
 )
+from . import editions
 from .logo import LOGO_MARK
 from .themes import Theme, resolve_theme
 
@@ -277,6 +276,7 @@ def _document(
     """把主题变量、CSS 与卡片主体组装成一个完整的 HTML 文档。"""
 
     css = _CSS.replace("__WIDTH__", str(int(width))).replace("__COLUMNS__", str(int(columns)))
+    css += editions.BASE + editions.STYLES.get(theme.key, "")
     if theme.glass:
         css += _GLASS_CSS
     if extra_css:
@@ -454,13 +454,9 @@ def _footer(note: str, meta: Sequence[str] = ()) -> str:
     )
 
 
-def _sheet(*fragments: str, stamp: str = "") -> str:
-    watermark = f'<div class="stamp">{esc(stamp)}</div>' if stamp else ""
-    inner = "".join(fragment for fragment in fragments if fragment)
-    return (
-        '<div class="canvas"><div class="veil"></div>'
-        f'<div class="sheet">{inner}{watermark}</div></div>'
-    )
+def _sheet(theme: Theme, hero: str, body: str, footer: str, *, stamp: str = "") -> str:
+    inner = editions.frame(theme.key, hero, body, footer, stamp)
+    return '<div class="canvas"><div class="veil"></div>' + inner + "</div></div>"
 
 
 def pack_columns(weights: Sequence[int], columns: int) -> list[list[int]]:
@@ -548,7 +544,7 @@ def build_help_card(
     hero = _hero(
         eyebrow="Bangumi Nexus",
         title="我的番剧",
-        sub="搜番 · 追番 · 订阅 · 播报 —— 八个数据源汇成一张卡",
+        sub="搜番与选季 · 群追番 · 资源订阅 · 个人周报",
         chips=_chips(
             (
                 "Bangumi",
@@ -570,9 +566,9 @@ def build_help_card(
     )
     notice = (
         '<div class="notice"><span class="ico">\U0001f4a1</span>'
-        f"<p>下面所有指令都以 <code>{esc(prefix)}</code> 开头；"
-        f"发送 <code>{esc(prefix)}番剧中枢 极光</code> 可临时换个配色看看。"
-        "别名与主指令完全等价。</p></div>"
+        f"<p>看放送用 <code>{esc(prefix)}追番</code>　等字幕用 <code>{esc(prefix)}sub</code>　"
+        f"个人记录用 <code>{esc(prefix)}绑定Bangumi</code>　"
+        f"群日程用 <code>{esc(prefix)}今日追番表</code></p></div>"
     )
     weights = [_category_weight(category, width) for category in categories]
     buckets = pack_columns(weights, columns)
@@ -591,7 +587,7 @@ def build_help_card(
         resolved,
         width=width,
         columns=columns,
-        body=_sheet(hero, body, footer, stamp="NEXUS"),
+        body=_sheet(resolved, hero, body, footer, stamp="NEXUS"),
     )
 
 
@@ -640,7 +636,9 @@ def build_calendar_card(
     )
     body = f'<div class="body"><div class="week">{"".join(cells)}</div></div>'
     footer = _footer("数据来源 bgm.tv", ("每日放送", version) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="CALENDAR"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="CALENDAR")
+    )
 
 
 def build_today_card(
@@ -735,7 +733,9 @@ def build_today_card(
         stats=tuple(stats),
     )
     footer = _footer("数据来源 bgm.tv", ("今日放送", version) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="TODAY"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="TODAY")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -859,7 +859,9 @@ def build_subject_card(
         f"置信度 {match.confidence:.0%}" if match.confidence else "跨源聚合",
         (version,) if version else (),
     )
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="SUBJECT"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="SUBJECT")
+    )
 
 
 def build_search_card(
@@ -913,7 +915,9 @@ def build_search_card(
         stats=(_stat(len(subjects), "HITS", accent=True),),
     )
     footer = _footer("数据来源 bgm.tv", ("搜索", version) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="SEARCH"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="SEARCH")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -979,7 +983,9 @@ def build_episode_card(
         + "</div>"
     )
     footer = _footer("数据来源 bgm.tv", ("分集", version) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="EPISODE"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="EPISODE")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1010,8 +1016,10 @@ def build_watchlist_card(
         countdown = airing.get(item.subject_id, "")
         if countdown:
             chips.append(_chip(countdown, variant="mono"))
+        if item.total and item.progress > item.total:
+            chips.append(_chip("总集数待核对", variant="solid"))
         if item.score:
-            chips.append(_chip(f"评分 {item.score:.1f}", variant="ghost"))
+            chips.append(_chip(f"群评分 {item.score:.1f}", variant="ghost"))
         tiles.append(
             '<div class="tile">'
             + _thumb(covers.get(item.subject_id, ""), item.title)
@@ -1030,17 +1038,17 @@ def build_watchlist_card(
     hero = _hero(
         eyebrow="WATCHLIST",
         title=owner or "我的追番",
-        sub="进度可用 /看到 <名称> <集数> 更新，写 +1 表示往前推一集",
+        sub="用 /群进度 <名称> <集数> 修改群记录，个人进度用 /看到",
         stats=(
             _stat(len(items), "TOTAL", accent=True),
             _stat(watching, "WATCHING"),
             _stat(done, "DONE"),
         ),
     )
-    footer = _footer(
-        "追番数据保存在本地 SQLite", ("追番表", version) if version else ()
+    footer = _footer("追番数据保存在本地 SQLite", ("追番表", version) if version else ())
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="WATCH")
     )
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="WATCH"))
 
 
 # ---------------------------------------------------------------------------
@@ -1128,7 +1136,7 @@ def build_feed_card(
     )
     body = f'<div class="body">{"".join(blocks)}</div>'
     footer = _footer("订阅可用 /sub_list 管理", ("RSS", version) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="FEED"))
+    return _document(resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="FEED"))
 
 
 def build_picker_card(
@@ -1142,13 +1150,14 @@ def build_picker_card(
     excludes: Sequence[str] = (),
     width: int = CARD_WIDTH,
     version: str = "",
+    subjects: bool = False,
 ) -> str:
     """选源卡：把候选字幕组编号列出来，等用户回一个数字。
 
     「options」 每项为 「(序号, 组名, 补充说明, 标记)」，「标记」 是简繁 / 画质 / 片源
     这类差异 —— 用户在这一步看清差异，才不会订完才发现被同一集刷四遍。
 
-    这张卡是一次性的中间过程，选完由 main.py 撤回，所以不放 footer 链接。
+    同一张卡的号码只对发起人有效。
     """
     resolved = theme if isinstance(theme, Theme) else resolve_theme(theme)
     rows = [
@@ -1161,14 +1170,14 @@ def build_picker_card(
         )
     blocks.append(
         _block(
-            "可选源",
+            "匹配条目" if subjects else "可选源",
             _rows(rows) or _empty("这部番在 Mikan 上还没有字幕组发布"),
             hint=f"{len(rows)} 个",
         )
     )
     if excludes:
         blocks.append(
-            _block("已生效的排除项", _chips(excludes, variant="ghost", limit=12), hint="全局")
+            _block("已生效的排除项", _chips(excludes, variant="ghost", limit=12), hint="本群")
         )
     blocks.append(
         _block(
@@ -1177,15 +1186,15 @@ def build_picker_card(
         )
     )
     hero = _hero(
-        eyebrow="PICK A SOURCE",
+        eyebrow="SELECT TITLE" if subjects else "PICK A SOURCE",
         title=clip(title, 34) or "挑一个更新源",
-        sub=subtitle or "回复序号完成订阅",
-        stats=(_stat(len(rows), "SOURCES", accent=True),),
+        sub=subtitle or ("回复序号选择作品" if subjects else "已订阅全部源，回复序号固定发布组"),
+        stats=(_stat(len(rows), "TITLES" if subjects else "SOURCES", accent=True),),
         small=text_width(title) > 30,
     )
     body = f'<div class="body">{"".join(blocks)}</div>'
-    footer = _footer("选完这条列表会自动撤回", (version,) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="PICK"))
+    footer = _footer("由发起人回复序号，3 分钟内有效", (version,) if version else ())
+    return _document(resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="PICK"))
 
 
 def build_notice_card(
@@ -1222,7 +1231,7 @@ def build_notice_card(
     )
     body = f'<div class="body">{"".join(blocks) or _empty("没有更多内容")}</div>'
     footer = _footer("更新提醒", (version,) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp=stamp))
+    return _document(resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp=stamp))
 
 
 # ---------------------------------------------------------------------------
@@ -1279,7 +1288,9 @@ def build_gacha_card(
         blocks.append(_block("简介", f'<div class="para">{esc(summary)}</div>'))
     body = f'<div class="body">{"".join(blocks)}</div>'
     footer = _footer("再抽一次就再发一遍指令", (version,) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="GACHA"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="GACHA")
+    )
 
 
 def build_recommend_card(
@@ -1319,7 +1330,9 @@ def build_recommend_card(
         stats=(_stat(len(items), "TITLES", accent=True),),
     )
     footer = _footer("数据来源 agedm.io", (version,) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="PICKS"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="PICKS")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1377,7 +1390,9 @@ def build_season_card(
         ),
     )
     footer = _footer("数据来源 yuc.wiki", (version,) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="SEASON"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="SEASON")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1408,7 +1423,9 @@ def build_diagnose_card(
     )
     body = f'<div class="body">{_block("逐源结果", _rows(rows) or _empty("没有可检查的源"))}</div>'
     footer = _footer("/番剧诊断", (version,) if version else ())
-    return _document(resolved, width=width, body=_sheet(hero, body, footer, stamp="CHECK"))
+    return _document(
+        resolved, width=width, body=_sheet(resolved, hero, body, footer, stamp="CHECK")
+    )
 
 
 def build_anirss_card(
@@ -1480,7 +1497,7 @@ def build_anirss_card(
     return _document(
         resolved,
         width=width,
-        body=_sheet(hero, body, footer, stamp="SYNC" if reachable else "SETUP"),
+        body=_sheet(resolved, hero, body, footer, stamp="SYNC" if reachable else "SETUP"),
     )
 
 

@@ -19,8 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nexus.config import NexusConfig
-from nexus.models import CalendarDay, FeedItem, Notification, Subject, WatchItem
-from nexus.services.scheduler import Scheduler
+from nexus.models import CalendarDay, FeedItem, Subject, WatchItem
 from nexus.services.search import SearchService
 from nexus.services.subscriptions import _peak_episode
 from nexus.services.watchlist import (
@@ -296,51 +295,20 @@ class Test回填不串台:
         assert changed == 1
 
 
-def _scheduler(deps: Any, *, with_watchlist: bool = True) -> Scheduler:
-    """只跑 「_backfill」 这一条路径，其余协作者给占位对象。"""
+@pytest.mark.parametrize("number", [1, 5, 19, None, 0, "", "SP", "abc"])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_资源发布不改变已看(store: Store, number: Any, enabled: bool) -> None:
+    from nexus.models import Subscription
+    from nexus.services.feeds import collect
 
-    return Scheduler(
-        cast(Any, deps),
-        search=cast(Any, SimpleNamespace()),
-        subscriptions=cast(Any, SimpleNamespace()),
-        notifier=cast(Any, SimpleNamespace()),
-        watchlist=_watchlist(deps) if with_watchlist else None,
-    )
-
-
-def _notice(title: str, episode: Any) -> Notification:
-    payload: dict[str, Any] = {"episode": episode} if episode is not None else {}
-    return Notification(kind="rss", title=title, payload=payload)
-
-
-class Test调度器把rss更新接到回填:
-    async def test_默认开着就会回填(self, store: Store) -> None:
-        deps = _deps(store, NexusConfig())
-        assert deps.conf.rss_auto_progress is True
-        await _watch(store, UMO_A, "某番", progress=2)
-        await _scheduler(deps)._backfill(UMO_A, _notice("某番", 5))
-        assert (await store.list_watch(UMO_A))[0].progress == 5
-
-    async def test_关掉开关就不动数据(self, store: Store) -> None:
-        deps = _deps(store, NexusConfig(rss_auto_progress=False))
-        await _watch(store, UMO_A, "某番", progress=2)
-        await _scheduler(deps)._backfill(UMO_A, _notice("某番", 5))
-        assert (await store.list_watch(UMO_A))[0].progress == 2
-
-    async def test_没装追番服务时安静跳过(self, store: Store) -> None:
-        deps = _deps(store, NexusConfig())
-        await _watch(store, UMO_A, "某番", progress=2)
-        await _scheduler(deps, with_watchlist=False)._backfill(UMO_A, _notice("某番", 5))
-        assert (await store.list_watch(UMO_A))[0].progress == 2
-
-    @pytest.mark.parametrize("episode", [None, 0, "", "SP", "abc"])
-    async def test_通知里没有可用集号时不动数据(self, store: Store, episode: Any) -> None:
-        """「episode」 是 1.2.0 才加的字段，老通知或非数字集号都要能兜住。"""
-
-        deps = _deps(store, NexusConfig())
-        await _watch(store, UMO_A, "某番", progress=2)
-        await _scheduler(deps)._backfill(UMO_A, _notice("某番", episode))
-        assert (await store.list_watch(UMO_A))[0].progress == 2
+    conf = NexusConfig(rss_auto_progress=enabled, rss_first_poll_silent=False)
+    await _watch(store, UMO_A, "某番", progress=2)
+    sub = await store.add_subscription(Subscription(0, UMO_A, "某番", "https://example.org/feed"))
+    event = FeedItem("entry", f"[组] 某番 - {number} [Baha]")
+    await store.atomic(lambda conn: collect(conn, sub, [event], conf))
+    assert (await store.list_watch(UMO_A))[0].progress == 2
+    assert bool(await store.query("SELECT * FROM episode_facts")) is enabled
+    assert (await store.query("SELECT state FROM deliveries"))[0]["state"] == "pending"
 
 
 def _day(*names: str) -> list[CalendarDay]:
@@ -446,16 +414,16 @@ class Test认领关系不会插出重复行:
             (row.id, "名侦探光之美少女", 4)
         ]
 
-    async def test_标题撞上另一行时合并成一条(self, store: Store) -> None:
-        """唯一索引不允许同名并存，撞车时保留带 id 的那行，别抛给用户。"""
+    async def test_标题撞上另一行时原样保留(self, store: Store) -> None:
+        """外部同步改名不允许覆盖另一条记录。"""
 
         keep = await _watch(store, UMO_A, "甲番", progress=5)
         await _watch(store, UMO_A, "乙番", progress=1)
         keep.title = "乙番"
-        saved = await store.upsert_watch(keep)
-        assert saved.id == keep.id
+        with pytest.raises(ValueError, match="保留"):
+            await store.upsert_watch(keep)
         rows = await store.list_watch(UMO_A)
-        assert [(item.id, item.title, item.progress) for item in rows] == [(keep.id, "乙番", 5)]
+        assert {(item.title, item.progress) for item in rows} == {("甲番", 5), ("乙番", 1)}
 
     async def test_id指向别的会话时不误改(self, store: Store) -> None:
         """id 只在本会话内有效，跨会话必须当成新行。"""

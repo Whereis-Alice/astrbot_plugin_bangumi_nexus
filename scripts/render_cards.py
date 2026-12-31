@@ -268,7 +268,7 @@ async def _render(
                     target_width=target_width,
                     ladder=ladder,
                 )
-                # 一旦降过档就别再往上试：六张卡的清晰度保持一致，看起来才像一套。
+                # 一旦降过档就别再往上试：所有卡的清晰度保持一致，看起来才像一套。
                 ladder = _scale_ladder(used)
                 report.append(f"{destination.name}: {size / 1024:.0f} KiB @{used:g}x")
 

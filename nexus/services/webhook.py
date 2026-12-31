@@ -1,27 +1,4 @@
-"""下载器 Webhook 接入。
-
-把 AutoBangumi、ani-rss（或任何愿意 POST 同构 JSON 的下载器）推来的事件翻译成
-本插件的 「Notification」，再交给 「Notifier」 去做人格口播、卡片渲染和重试投递。
-
-相比上游 「astrbot_plugin_autobangumi_notify」，这里多做三件事：
-
-1. **精确路由**：除了配置里的固定推送目标，还能只推给「追番表里真的有这部番」
-   的会话 —— 一台 AutoBangumi 服务多个群时，不用再把所有番刷给所有人；
-2. **进度回填**：新集入库时顺手把追番表的进度推进到对应集数，
-   于是 「/追番列表」 的进度条不用手动 「/看到」 也能跟上；
-3. **封面补全**：上游不给海报时，回落到 Bangumi 的条目封面，卡片不会开天窗；
-4. **中文事件名**：ani-rss 的 Webhook 模板只能给出中文动作名（「下载完成」）
-   和 emoji（「🎉」），这里一并认下来，用户直接写 「"event": "${action}"」 就行；
-5. **静默记账**：ani-rss 允许一次订阅同时推「开始下载」和「下载完成」，
-   全发卡片会一集刷两条 —— 「webhook_silent_kinds」 里列出的事件只回填进度、
-   不发卡片；
-6. **自动补追番**：某部番第一次推过来、而固定通知目标的追番表里还没有它时，
-   顺手建一条（「webhook_auto_watch」）—— 在下载器那边订阅了就是「我要追」，
-   不该逼用户回聊天窗口再 「/追番」 一次进度才开始动。
-
-Copyright (C) 2026 Whereis-Alice and AstrBot Plugin Authors.
-Licensed under the GNU Affero General Public License v3.0 or later.
-"""
+"""下载器事件接收、按群分发和资源记账。群追番与用户已看不会被自动推进。"""
 
 from __future__ import annotations
 
@@ -36,14 +13,13 @@ from astrbot.api import logger
 
 from ..episode_numbers import episode_label, episode_number, inner_episode, progress_episode
 from ..models import Notification, Subject
-from ..titles import MATCH_THRESHOLD, qualify_season, similarity
+from ..titles import qualify_season
 from .base import Deps
+from .groups import download_allowed
 from .notifier import Notifier
 from .search import RESOLVE_CANDIDATES, pick_by_season
 from .watchlist import (
-    STATUS_DROPPED,
     WatchlistService,
-    backfill_progress,
     ensure_watch,
 )
 
@@ -219,7 +195,9 @@ class WebhookService:
         self._last_kind = notification.kind
 
         targets = await self.targets_for(notification)
-        silent = notification.kind in self.silent_kinds()
+        silent = notification.kind in self.silent_kinds() or (
+            notification.kind == "rss_error" and not conf.rss_error_notify
+        )
         if not targets:
             deps.activity.warn("webhook", f"{notification.title} 没有匹配的推送目标")
             return {"ok": True, "kind": notification.kind, "delivered": 0, "targets": 0}
@@ -231,15 +209,25 @@ class WebhookService:
         created: tuple[str, ...] = ()
         if notification.kind in PROGRESS_KINDS:
             created = await self._sync_watchlist(notification, targets)
+        # 所有目标同事务入队，只给确实补建了条目的目标添加说明。
+        overrides = {}
         if created:
-            notification = replace(notification, lines=(*notification.lines, AUTO_WATCH_LINE))
-
-        sent = 0
+            with_note = replace(notification, lines=(*notification.lines, AUTO_WATCH_LINE))
+            if set(created) == set(targets):
+                notification = with_note
+            else:
+                overrides = dict.fromkeys(created, with_note)
+        sent = await self._notifier.dispatch(
+            notification,
+            targets,
+            channel="webhook",
+            silent="已按设置静默" if silent else "",
+            overrides=overrides,
+            record=conf.webhook_auto_progress and notification.kind in PROGRESS_KINDS,
+        )
         if silent:
             self._silenced += 1
-        else:
-            sent = await self._notifier.dispatch(notification, targets)
-            self._delivered += sent
+        self._delivered += sent
         tail = "静默记账" if silent else f"→ {sent}/{len(targets)}"
         deps.activity.info("webhook", f"{notification.title} · {notification.kind} {tail}")
         return {
@@ -253,7 +241,7 @@ class WebhookService:
         }
 
     def silent_kinds(self) -> frozenset[str]:
-        """配置里声明的「只回填进度、不发卡片」事件集合。
+        """配置里声明的「只记录事件、不发卡片」集合。
 
         用户可能写内部 kind（「download_complete」）、上游中文动作名（「下载完成」）
         甚至 emoji，统一折成内部 kind 再比对，免得因为写法不同而静默失效。
@@ -407,6 +395,7 @@ class WebhookService:
             cover=cover,
             payload={
                 "source": _first(raw, "source", "from") or "webhook",
+                "event_id": _first(raw, "event_id", "eventId", "notification_id"),
                 "season": season,
                 "episode": episode,
                 "current_episode": current,
@@ -481,108 +470,51 @@ class WebhookService:
     # 路由
     # ------------------------------------------------------------------
     async def targets_for(self, notification: Notification) -> tuple[str, ...]:
-        """决定这条事件推给谁。
-
-        固定目标始终收；打开 「webhook_notify_watchers」 后，追番表里有这部番的
-        会话也会收到 —— 这样一台下载器服务多个群时不会互相刷屏。
-        RSS 类错误属于运维信息，只发固定目标，不去烦普通群。
-
-        固定目标优先取 「webhook_targets」，留空才退回 「push_targets」。
-        分开两个字段是因为这两条链的收件人经常不一样 —— 下载完成属于噪音较大的
-        流水账，多数人想丢进某个群；每日播报则更常留在私聊。共用一份名单的话，
-        想把下载通知挪进群就得连带把播报也挪走，反过来也一样。
-        """
         deps = self._deps
-        conf = deps.conf
-        targets = list(self._notifier.resolve_targets(self.fixed_targets()))
-        if conf.webhook_notify_watchers and notification.kind != "rss_error":
-            targets.extend(await self._watchers(notification.title))
-        return tuple(dict.fromkeys(target for target in targets if target))
+        fixed = self._notifier.resolve_targets(self.fixed_targets())
+        explicit = [
+            row["umo"]
+            for row in await deps.store.all_prefs()
+            if row["key"] == "webhook_mode" and row["value"] in {"all", "selected", "watching"}
+        ]
+        targets = []
+        for umo in dict.fromkeys((*fixed, *explicit)):
+            if await download_allowed(deps, umo, notification, fixed=umo in fixed):
+                targets.append(umo)
+        return tuple(targets)
 
     def fixed_targets(self) -> tuple[str, ...]:
-        """本链的固定收件人：「webhook_targets」 优先，留空退回 「push_targets」。
+        """下载接收方与放送日历完全独立。"""
+        return self._deps.conf.webhook_targets
 
-        返回的是配置原文而非解析结果 —— 解析（平台标识重映射、去重）统一由
-        Notifier 负责，这里只管「该看哪份名单」。
-        """
-        conf = self._deps.conf
-        return conf.webhook_targets or conf.push_targets
-
-    async def _watchers(self, title: str) -> list[str]:
-        """找出追番表里收录了这部番的会话。"""
-        deps = self._deps
-        if not title:
-            return []
-        try:
-            items = await deps.store.list_watch("")
-        except Exception as error:  # noqa: BLE001
-            deps.activity.warn("webhook", f"读取追番表失败：{error}")
-            return []
-        return [
-            item.umo
-            for item in items
-            if item.status != STATUS_DROPPED and similarity(item.title, title) >= MATCH_THRESHOLD
-        ]
-
-    # ------------------------------------------------------------------
-    # 追番表联动
-    # ------------------------------------------------------------------
     async def _sync_watchlist(
         self, notification: Notification, targets: tuple[str, ...]
     ) -> tuple[str, ...]:
-        """新集入库时维护追番表，返回自动新建了条目的会话。
-
-        两步、两个开关，互不牵连：
-
-        1. 「webhook_auto_watch」：固定通知目标的追番表里还没有这部番就补一条；
-        2. 「webhook_auto_progress」：把追番进度推到这一集，只往前不往后 ——
-           补种老集数不该把用户已经看到的进度打回去。
-
-        为什么必须是两个独立开关：想「只记进度、别动我的清单」和想「先把清单建好、
-        进度我自己点」的人都存在，把补条目挂在回填开关底下，任何一方都会被误伤。
-
-        为什么补条目只认固定名单、回填却覆盖全部收件人：追番联动派生出来的会话
-        本来就有条目（正因为有才收到通知），需要的只是进度；往这些会话里再建
-        条目毫无意义，往陌生会话里建更是越权。
-
-        顺序也是有意的 —— 先补条目再回填，新建的那条在同一次请求里就能拿到进度，
-        不必等下一集才开始动。
-        """
+        """可选的自动建条联动，仅对固定目标且未选片的群生效。"""
         deps = self._deps
-        conf = deps.conf
-        if self._watchlist is None:
+        if self._watchlist is None or not deps.conf.webhook_auto_watch:
             return ()
-        created: tuple[str, ...] = ()
-        if conf.webhook_auto_watch:
-            created = await ensure_watch(
-                deps,
-                self._watchlist,
-                title=notification.title,
-                targets=self._notifier.resolve_targets(self.fixed_targets()),
-                cover=notification.cover,
-                channel="webhook",
-                total=_as_int(notification.payload.get("total_episodes")),
-                subject_id=_as_int(notification.payload.get("subject_id")),
-            )
-            self._created += len(created)
-        if conf.webhook_auto_progress:
-            # 只认本次确认的整集，不用订阅统计，也不截断特别篇编号。
-            payload = notification.payload
-            await backfill_progress(
-                deps,
-                self._watchlist,
-                title=notification.title,
-                episode=progress_episode(payload.get("event_episode")),
-                targets=targets,
-                channel="webhook",
-                total=_as_int(payload.get("total_episodes")),
-            )
+        fixed = self._notifier.resolve_targets(self.fixed_targets())
+        allowed = [
+            t
+            for t in targets
+            if t in fixed
+            and await deps.store.get_pref(t, "webhook_mode", "inherit") in {"inherit", "all"}
+        ]
+        created = await ensure_watch(
+            deps,
+            self._watchlist,
+            title=notification.title,
+            targets=allowed,
+            cover=notification.cover,
+            channel="webhook",
+            total=_as_int(notification.payload.get("total_episodes")),
+            subject_id=_as_int(notification.payload.get("subject_id")),
+        )
+        self._created += len(created)
         return created
 
-    # ------------------------------------------------------------------
-    # 观测
-    # ------------------------------------------------------------------
-    async def selftest(self) -> dict[str, Any]:
+    async def selftest(self, umo: str = "") -> dict[str, Any]:
         """给 WebUI 的「发一条测试通知」按钮用。"""
         notification = Notification(
             kind="test",
@@ -590,7 +522,7 @@ class WebhookService:
             lines=("这是一条测试通知。", "看到这张卡说明 Webhook 到消息平台的链路是通的。"),
             subtitle=KIND_PHRASE["test"],
         )
-        targets = self._notifier.resolve_targets(self.fixed_targets())
+        targets = (umo,) if umo else self._notifier.resolve_targets(self.fixed_targets())
         sent = await self._notifier.dispatch(notification, targets)
         return {"ok": bool(sent), "delivered": sent, "targets": len(targets)}
 

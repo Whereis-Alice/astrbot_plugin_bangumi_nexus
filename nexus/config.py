@@ -22,6 +22,7 @@ from .constants import (
     MIN_RSS_INTERVAL_MINUTES,
 )
 from .dedup import normalize_prefer
+from .settings import flatten_settings
 
 # ani-rss 的默认端口与地址规范化属于协议知识，放在客户端模块里只存一份；
 # 配置层直接复用，用户填 「192.168.1.8」 也能存成可用的 base URL。
@@ -164,6 +165,14 @@ def parse_hours(value: Any) -> tuple[int, ...]:
 class NexusConfig:
     """一次解析、随处引用的运行时配置快照。"""
 
+    watch_updates_enabled: bool = True
+    watch_interval_minutes: int = 30
+    sequel_enabled: bool = False
+    personal_sync_minutes: int = 60
+    weekly_time: str = "20:00"
+    rss_error_notify: bool = False
+    compact_notices: bool = True
+    llm_timeout_seconds: int = 20
     # 渲染
     card_theme: str = "midnight"
     card_renderer: str = "auto"
@@ -181,7 +190,7 @@ class NexusConfig:
     search_max_results: int = 5
     enable_cross_match: bool = True
     translate_summary: bool = False
-    translate_provider_id: str = ""
+    translate_provider_id: tuple[str, ...] = ()
     long_reply_as_card: bool = True
     show_watch_text: bool = True
     # 每日播报
@@ -199,7 +208,7 @@ class NexusConfig:
     # 人格转述
     persona_reply_enabled: bool = True
     persona_id: str = ""
-    persona_provider_id: str = ""
+    persona_provider_id: tuple[str, ...] = ()
     persona_instruction: str = DEFAULT_PERSONA_INSTRUCTION
     persona_max_chars: int = 180
     #: 人格转述两次都失败时，用一句确定性文案填「播报」位。默认开 —— 卡片版式里
@@ -210,7 +219,7 @@ class NexusConfig:
     rss_interval_minutes: int = 15
     rss_max_items_per_poll: int = 5
     rss_first_poll_silent: bool = True
-    #: 只给番名订阅时，先列出 Mikan 上的字幕组让用户回序号，而不是直接收下全部发布。
+    #: 只给番名订阅时，立即订阅全部发布，随后可回复序号固定字幕组。
     rss_pick_source: bool = True
     rss_history_days: int = 14
     #: 跨会话生效的排除项（预设名或自定义词）。会话级 「/sub_exclude」 会叠加在它之上。
@@ -221,7 +230,7 @@ class NexusConfig:
     rss_episode_prefer: tuple[str, ...] = EPISODE_PREFER_DEFAULT
     #: 同集归并的跨轮次时间窗（小时）。0 表示只在单次轮询内归并。
     rss_episode_dedup_window_hours: int = EPISODE_DEDUP_WINDOW_HOURS
-    #: RSS 推出新集时顺手把追番进度推到那一集。
+    #: 单独记录 RSS 资源发布进度。
     rss_auto_progress: bool = True
     rsshub_base: str = "https://rsshub.app"
     mikan_base: str = "https://mikanani.me"
@@ -229,10 +238,10 @@ class NexusConfig:
     webhook_enabled: bool = False
     webhook_path: str = "bangumi_nexus/notify"
     webhook_token: str = ""
-    webhook_notify_watchers: bool = True
+    webhook_notify_watchers: bool = False
     webhook_auto_progress: bool = True
     #: 下载器第一次推某部番过来时，若固定通知目标的追番表里还没有它就自动补一条。
-    webhook_auto_watch: bool = True
+    webhook_auto_watch: bool = False
     webhook_port: int = 0
     webhook_bind: str = "0.0.0.0"
     webhook_silent_kinds: tuple[str, ...] = ()
@@ -295,6 +304,7 @@ class NexusConfig:
 def load_config(raw: Mapping[str, Any] | Any, *, themes: tuple[str, ...] = ()) -> NexusConfig:
     """从 AstrBotConfig（或任何 Mapping）构造配置快照。永不抛错。"""
 
+    raw = flatten_settings(raw)
     theme_pool = themes or ("midnight",)
 
     def theme(key: str, default: str) -> str:
@@ -304,6 +314,16 @@ def load_config(raw: Mapping[str, Any] | Any, *, themes: tuple[str, ...] = ()) -
         )
 
     return NexusConfig(
+        watch_updates_enabled=_as_bool(_get(raw, "watch_updates_enabled", True), True),
+        watch_interval_minutes=_as_int(
+            _get(raw, "watch_interval_minutes", 30), 30, low=10, high=1440
+        ),
+        sequel_enabled=_as_bool(_get(raw, "sequel_enabled", False), False),
+        personal_sync_minutes=_as_int(_get(raw, "personal_sync_minutes", 60), 60, low=0, high=1440),
+        weekly_time=parse_times(_get(raw, "weekly_time", ""), ("20:00",))[0],
+        rss_error_notify=_as_bool(_get(raw, "rss_error_notify", False), False),
+        compact_notices=_as_bool(_get(raw, "compact_notices", True), True),
+        llm_timeout_seconds=_as_int(_get(raw, "llm_timeout_seconds", 20), 20, low=3, high=120),
         card_theme=theme("card_theme", "midnight"),
         card_renderer=_as_choice(_get(raw, "card_renderer", "auto"), RENDERERS, "auto"),
         card_width=_as_int(_get(raw, "card_width", 860), 860, low=640, high=1400),
@@ -318,7 +338,7 @@ def load_config(raw: Mapping[str, Any] | Any, *, themes: tuple[str, ...] = ()) -
         search_max_results=_as_int(_get(raw, "search_max_results", 5), 5, low=1, high=20),
         enable_cross_match=_as_bool(_get(raw, "enable_cross_match", True), True),
         translate_summary=_as_bool(_get(raw, "translate_summary", False), False),
-        translate_provider_id=_as_str(_get(raw, "translate_provider_id", "")),
+        translate_provider_id=_as_list(_get(raw, "translate_provider_id", "")),
         long_reply_as_card=_as_bool(_get(raw, "long_reply_as_card", True), True),
         show_watch_text=_as_bool(_get(raw, "show_watch_text", True), True),
         push_enabled=_as_bool(_get(raw, "push_enabled", False), False),
@@ -332,7 +352,7 @@ def load_config(raw: Mapping[str, Any] | Any, *, themes: tuple[str, ...] = ()) -
         push_only_watchlist=_as_bool(_get(raw, "push_only_watchlist", False), False),
         persona_reply_enabled=_as_bool(_get(raw, "persona_reply_enabled", True), True),
         persona_id=_as_str(_get(raw, "persona_id", "")),
-        persona_provider_id=_as_str(_get(raw, "persona_provider_id", "")),
+        persona_provider_id=_as_list(_get(raw, "persona_provider_id", "")),
         persona_instruction=_as_str(
             _get(raw, "persona_instruction", ""), DEFAULT_PERSONA_INSTRUCTION
         ),
@@ -365,9 +385,9 @@ def load_config(raw: Mapping[str, Any] | Any, *, themes: tuple[str, ...] = ()) -
         webhook_enabled=_as_bool(_get(raw, "webhook_enabled", False), False),
         webhook_path=_as_str(_get(raw, "webhook_path", ""), "bangumi_nexus/notify"),
         webhook_token=_as_str(_get(raw, "webhook_token", "")),
-        webhook_notify_watchers=_as_bool(_get(raw, "webhook_notify_watchers", True), True),
+        webhook_notify_watchers=_as_bool(_get(raw, "webhook_notify_watchers", False), False),
         webhook_auto_progress=_as_bool(_get(raw, "webhook_auto_progress", True), True),
-        webhook_auto_watch=_as_bool(_get(raw, "webhook_auto_watch", True), True),
+        webhook_auto_watch=_as_bool(_get(raw, "webhook_auto_watch", False), False),
         webhook_port=_as_int(_get(raw, "webhook_port", 0), 0, low=0, high=65535),
         webhook_bind=_as_str(_get(raw, "webhook_bind", ""), "0.0.0.0"),
         webhook_silent_kinds=_as_list(_get(raw, "webhook_silent_kinds", ())),

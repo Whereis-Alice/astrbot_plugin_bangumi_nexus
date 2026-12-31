@@ -146,7 +146,10 @@ class Test首次同步:
         assert result["added"] == ["名侦探光之美少女"]
         rows = await store.list_watch(UMO)
         assert len(rows) == 1
-        assert rows[0].progress == 22
+        assert rows[0].progress == 0
+        assert (await store.query("SELECT episode FROM episode_facts WHERE source='anirss'"))[0][
+            "episode"
+        ] == 22
         assert rows[0].total == 50
         assert rows[0].subject_id == 523174
         assert rows[0].weekday == 7
@@ -168,11 +171,11 @@ class Test首次同步:
         await service.sync()
         assert len(await store.list_watch(UMO)) == 1
 
-    async def test_完结的直接标成看完(self, store: Store) -> None:
+    async def test_下载完结不代替看完(self, store: Store) -> None:
         service, _ = _service(store, AniRssSnapshot(entries=(_entry(completed=True),)))
         await service.sync()
         rows = await store.list_watch(UMO)
-        assert rows[0].status == "finished"
+        assert rows[0].status == "watching"
 
     async def test_停用的_ova_不搬过来(self, store: Store) -> None:
         """ani-rss 里停用的 OVA 基本都是加错留下的残渣。"""
@@ -196,13 +199,14 @@ class Test首次同步:
 
 
 class Test进度只往前:
-    async def test_远端更新时推进进度(self, store: Store) -> None:
+    async def test_远端更新时只推进下载器进度(self, store: Store) -> None:
         service, source = _service(store, AniRssSnapshot(entries=(_entry(progress=5),)))
         await service.sync()
         source.snapshot = AniRssSnapshot(entries=(_entry(progress=9),))
         result = await service.sync()
         rows = await store.list_watch(UMO)
-        assert rows[0].progress == 9
+        assert rows[0].progress == 0
+        assert (await store.query("SELECT MAX(episode) AS peak FROM episode_facts"))[0]["peak"] == 9
         assert result["updated"] and "名侦探光之美少女" in result["updated"][0]
 
     async def test_本地看得更快时不倒退(self, store: Store) -> None:
@@ -236,7 +240,13 @@ class Test进度只往前:
 class Test永不删除:
     async def test_远端消失只报失联(self, store: Store) -> None:
         service, source = _service(
-            store, AniRssSnapshot(entries=(_entry(), _entry(ani_id="a2", title="蔚蓝档案")))
+            store,
+            AniRssSnapshot(
+                entries=(
+                    _entry(),
+                    _entry(ani_id="a2", title="蔚蓝档案", bgm_url="https://bgm.tv/subject/999"),
+                )
+            ),
         )
         await service.sync()
         source.snapshot = AniRssSnapshot(entries=(_entry(),))
@@ -307,18 +317,44 @@ class Test订阅同步:
         assert len(await store.list_subscriptions(UMO)) == 1
 
 
+async def test_distinct_alias_and_same_id_retain_group_fields(store: Store):
+    service, source = _service(
+        store, AniRssSnapshot(entries=(_entry(),)), anirss_sync_subscriptions=True
+    )
+    await service.sync()
+    watch = (await store.list_watch(UMO))[0]
+    await store.update_watch(watch.id, progress=7, note="特别备注", score=9.0)
+    source.snapshot = AniRssSnapshot(
+        entries=(_entry(ani_id="a2", title="别名", url="https://example.org/new"),)
+    )
+    await service.sync()
+    rows = await store.list_watch(UMO)
+    subs = await store.list_subscriptions(UMO)
+    assert len(rows) == len(subs) == 1
+    assert (rows[0].title, rows[0].progress, rows[0].note, rows[0].score) == (
+        watch.title,
+        7,
+        "特别备注",
+        9.0,
+    )
+    assert subs[0].url == _entry().url
+
+
 class Test单条失败不拖垮整轮:
     async def test_超出上限逐条记账(self, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
-        entries = (_entry(), _entry(ani_id="a2", title="蔚蓝档案"))
+        entries = (
+            _entry(),
+            _entry(ani_id="a2", title="蔚蓝档案", bgm_url="https://bgm.tv/subject/999"),
+        )
         service, _ = _service(store, AniRssSnapshot(entries=entries))
         real = store.upsert_watch
         calls = {"n": 0}
 
-        async def flaky(item: WatchItem) -> WatchItem:
+        async def flaky(item: WatchItem, **kwargs) -> WatchItem:
             calls["n"] += 1
             if calls["n"] == 1:
                 raise ValueError("这个会话的追番表已经有 200 部，先清理一些再加吧")
-            return await real(item)
+            return await real(item, **kwargs)
 
         monkeypatch.setattr(store, "upsert_watch", flaky)
         result = await service.sync()
@@ -379,8 +415,13 @@ class Test状态与卡片:
 
     async def test_卡片有文本兜底(self, store: Store) -> None:
         service, _ = _service(store, AniRssSnapshot(entries=(_entry(),), total=1))
+        assert "名侦探光之美少女" not in (await service.card(UMO)).text
+        await service.sync(targets=(UMO,), force=True)
         reply = await service.card(UMO)
         assert "名侦探光之美少女" in reply.text
+        other = "demo:GroupMessage:00005"
+        assert "名侦探光之美少女" not in (await service.card(other)).text
+        assert not (await service.status(other))["last_result"]
         assert reply.card is not None
 
 
@@ -418,7 +459,7 @@ class Test离线导入:
         assert result["ok"] is True
         assert result["added"] == ["名侦探光之美少女"]
         rows = await store.list_watch(UMO)
-        assert (rows[0].progress, rows[0].total, rows[0].subject_id) == (22, 50, 523174)
+        assert (rows[0].progress, rows[0].total, rows[0].subject_id) == (0, 50, 523174)
         # 全程不碰网络，这是这条路存在的唯一理由。
         assert source.listed == 0
 
@@ -481,7 +522,7 @@ class Test离线导入:
         await offline.import_snapshot(RAW_EXPORT)
         live, _ = _service(store, AniRssSnapshot(entries=(_entry(progress=30),), total=1))
         result = await live.sync()
-        assert result["updated"] == ["名侦探光之美少女 → 30/50"]
+        assert result["updated"] == ["名侦探光之美少女 · 下载器 30/50"]
         assert len(await store.list_watch(UMO)) == 1
 
 

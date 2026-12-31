@@ -23,10 +23,11 @@ from typing import Any, TypeVar
 
 from .constants import MAX_SUBSCRIPTIONS_PER_SESSION, MAX_WATCHLIST_PER_SESSION
 from .models import Subscription, WatchItem
+from .schema import EXTENSIONS
 
 T = TypeVar("T")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watchlist (
@@ -147,18 +148,35 @@ class Store:
 
     def _migrate(self) -> None:
         conn = self._connection()
-        conn.executescript(_SCHEMA)
         current = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
-        # 迁移脚本按版本追加即可；空 dict 表示当前版本无需额外 DDL。
-        # v2 的 「episode_history」 与 v3 的 「anirss_links」 都是纯新增表，
-        # 由上面的建表脚本幂等创建，老库升级时不需要补 ALTER。
-        migrations: dict[int, tuple[str, ...]] = {}
-        for version in range(current + 1, SCHEMA_VERSION + 1):
-            for statement in migrations.get(version, ()):
-                conn.execute(statement)
-        if current != SCHEMA_VERSION:
+        if current > SCHEMA_VERSION:
+            raise RuntimeError("数据库版本较新，请检查插件版本")
+        with conn:
+            conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + EXTENSIONS)
+            if current < 4:
+                conn.execute(
+                    "INSERT OR IGNORE INTO feed_baseline SELECT id,url,last_checked FROM subscriptions "
+                    "WHERE last_checked > 0 AND (error='' OR last_item!='')"
+                )
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        conn.commit()
+
+    async def atomic(self, operation: Callable[[sqlite3.Connection], T]) -> T:
+        """在线程锁和同一写事务内运行。失败回滚，回调中不得执行网络请求。"""
+
+        def _transaction() -> T:
+            with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return operation(conn)
+
+        return await self._run(_transaction)
+
+    async def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        return await self._run(
+            lambda: [dict(row) for row in self._connection().execute(sql, params)]
+        )
+
+    async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        return await self.atomic(lambda conn: conn.execute(sql, params).rowcount)
 
     async def initialize(self) -> None:
         await self._run(self._migrate)
@@ -179,13 +197,18 @@ class Store:
     async def _run(self, func: Callable[[], T]) -> T:
         def _guarded() -> T:
             with self._lock:
-                return func()
+                try:
+                    return func()
+                except Exception:
+                    if self._conn is not None and self._conn.in_transaction:
+                        self._conn.rollback()
+                    raise
 
         return await asyncio.to_thread(_guarded)
 
     # -- 追番清单 -----------------------------------------------------------
 
-    async def upsert_watch(self, item: WatchItem) -> WatchItem:
+    async def upsert_watch(self, item: WatchItem, *, create_only: bool = False) -> WatchItem:
         """写入或更新一行追番记录。
 
         认领关系优先：「item.id」 非零时按 id 落库（连标题一起改），
@@ -196,6 +219,13 @@ class Store:
         def _work() -> WatchItem:
             conn = self._connection()
             now = time.time()
+            if create_only and item.subject_id:
+                prior = conn.execute(
+                    "SELECT * FROM watchlist WHERE umo=? AND subject_id=? LIMIT 1",
+                    (item.umo, item.subject_id),
+                ).fetchone()
+                if prior:
+                    return _watch_from_row(prior)
             target = 0
             if item.id:
                 owned = conn.execute(
@@ -204,15 +234,22 @@ class Store:
                 if owned is not None:
                     target = int(owned["id"])
             clash = conn.execute(
-                "SELECT id FROM watchlist WHERE umo=? AND title=?", (item.umo, item.title)
+                "SELECT * FROM watchlist WHERE umo=? AND title=?", (item.umo, item.title)
             ).fetchone()
             clash_id = int(clash["id"]) if clash is not None else 0
             if not target:
+                if (
+                    clash_id
+                    and item.subject_id
+                    and clash["subject_id"]
+                    and item.subject_id != clash["subject_id"]
+                ):
+                    raise ValueError("同名条目指向另一季，请先核对条目或使用不同名称")
+                if create_only and clash is not None:
+                    return _watch_from_row(clash)
                 target = clash_id
             elif clash_id and clash_id != target:
-                # 标题撞上另一行：唯一索引不允许并存，删掉同名的那行，
-                # 保留 id 指向的记录（它带着认领关系，更可信）。
-                conn.execute("DELETE FROM watchlist WHERE id=?", (clash_id,))
+                raise ValueError("该名称已由另一条追番使用，已保留两条记录")
             if not target:
                 count = conn.execute(
                     "SELECT COUNT(*) FROM watchlist WHERE umo=?", (item.umo,)
@@ -293,11 +330,16 @@ class Store:
             row = conn.execute(
                 "SELECT * FROM watchlist WHERE umo=? AND title=? LIMIT 1", (umo, title)
             ).fetchone()
-            if row is None:
+            if row is None and title.isdecimal():
                 row = conn.execute(
-                    "SELECT * FROM watchlist WHERE umo=? AND title LIKE ? LIMIT 1",
-                    (umo, f"%{title}%"),
+                    "SELECT * FROM watchlist WHERE umo=? AND subject_id=?", (umo, int(title))
                 ).fetchone()
+            if row is None and title and not title.isdecimal():
+                matches = conn.execute(
+                    "SELECT * FROM watchlist WHERE umo=? AND instr(lower(title),lower(?))>0 LIMIT 2",
+                    (umo, title),
+                ).fetchall()
+                row = matches[0] if len(matches) == 1 else None
             return _watch_from_row(row) if row else None
 
         return await self._run(_work)
@@ -341,15 +383,26 @@ class Store:
 
     # -- RSS 订阅 -----------------------------------------------------------
 
-    async def add_subscription(self, sub: Subscription) -> Subscription:
+    async def add_subscription(
+        self, sub: Subscription, *, create_only: bool = False
+    ) -> Subscription:
         def _work() -> Subscription:
             conn = self._connection()
             count = conn.execute(
                 "SELECT COUNT(*) FROM subscriptions WHERE umo=?", (sub.umo,)
             ).fetchone()[0]
             existing = conn.execute(
-                "SELECT id FROM subscriptions WHERE umo=? AND name=?", (sub.umo, sub.name)
+                "SELECT * FROM subscriptions WHERE umo=? AND name=?", (sub.umo, sub.name)
             ).fetchone()
+            if existing is not None:
+                if (
+                    existing["subject_id"]
+                    and sub.subject_id
+                    and existing["subject_id"] != sub.subject_id
+                ):
+                    raise ValueError("同名订阅已关联另一条目，请先核对")
+                if create_only:
+                    return _sub_from_row(existing)
             if existing is None and count >= MAX_SUBSCRIPTIONS_PER_SESSION:
                 raise ValueError(
                     f"这个会话已经有 {count} 条订阅，超出上限 {MAX_SUBSCRIPTIONS_PER_SESSION} 条"
@@ -657,6 +710,12 @@ class Store:
             # 同集记账的窗口最长也就几天，跟 「rss_history_days」 共用同一条清理线足够。
             extra = conn.execute("DELETE FROM episode_history WHERE at < ?", (cutoff,))
             removed += extra.rowcount
+            conn.execute(
+                "DELETE FROM deliveries WHERE state IN ('accepted','silent') AND updated<?",
+                (time.time() - 90 * 86400,),
+            )
+            conn.execute("DELETE FROM personal_events WHERE at<?", (time.time() - 400 * 86400,))
+            conn.execute("DELETE FROM audit_changes WHERE at<?", (time.time() - 90 * 86400,))
             conn.commit()
             return removed
 
@@ -817,6 +876,7 @@ class Store:
                     "total": item.total,
                     "score": item.score,
                     "weekday": item.weekday,
+                    "cover": item.cover,
                     "note": item.note,
                 }
                 for item in watch
@@ -836,62 +896,146 @@ class Store:
             "prefs": [pref for pref in prefs if not umo or pref["umo"] == umo],
         }
 
-    async def import_all(self, payload: dict[str, Any], *, umo: str = "") -> dict[str, int]:
-        """导入导出的备份。「umo」 非空时强制落到该会话，用于跨群搬家。"""
+    async def import_all(
+        self,
+        payload: dict[str, Any],
+        *,
+        umo: str = "",
+        strategy: str = "skip",
+        preview: bool = False,
+        changes: list[dict[str, str]] | None = None,
+    ) -> dict[str, int]:
+        """分享包只含群数据。默认跳过冲突，预览和应用运行同一事务。"""
+        if strategy not in {"skip", "merge", "replace"}:
+            raise ValueError("导入策略无效")
 
-        counters = {"watchlist": 0, "subscriptions": 0, "prefs": 0}
-        for raw in payload.get("watchlist") or []:
-            target = umo or str(raw.get("umo") or "")
-            title = str(raw.get("title") or "").strip()
-            if not target or not title:
-                continue
-            try:
-                await self.upsert_watch(
-                    WatchItem(
-                        id=0,
-                        umo=target,
-                        subject_id=int(raw.get("subject_id") or 0),
-                        title=title,
-                        status=str(raw.get("status") or "watching"),
-                        progress=int(raw.get("progress") or 0),
-                        total=int(raw.get("total") or 0),
-                        score=float(raw.get("score") or 0),
-                        weekday=int(raw.get("weekday") or 0),
-                        note=str(raw.get("note") or ""),
-                    )
-                )
-                counters["watchlist"] += 1
-            except (ValueError, TypeError):
-                continue
-        for raw in payload.get("subscriptions") or []:
-            target = umo or str(raw.get("umo") or "")
-            name = str(raw.get("name") or "").strip()
-            url = str(raw.get("url") or "").strip()
-            if not target or not name or not url:
-                continue
-            try:
-                await self.add_subscription(
-                    Subscription(
-                        id=0,
-                        umo=target,
-                        name=name,
-                        url=url,
-                        enabled=bool(raw.get("enabled", True)),
-                        subject_id=int(raw.get("subject_id") or 0),
-                        keywords=tuple(raw.get("keywords") or ()),
-                        excludes=tuple(raw.get("excludes") or ()),
-                    )
-                )
-                counters["subscriptions"] += 1
-            except (ValueError, TypeError):
-                continue
-        for raw in payload.get("prefs") or []:
-            target = umo or str(raw.get("umo") or "")
-            key = str(raw.get("key") or "")
-            if target and key:
-                await self.set_pref(target, key, str(raw.get("value") or ""))
-                counters["prefs"] += 1
-        return counters
+        def apply(conn: sqlite3.Connection) -> dict[str, int]:
+            counters = {"watchlist": 0, "subscriptions": 0, "prefs": 0, "skipped": 0}
+            conn.execute("SAVEPOINT import_preview")
+            for section, column, limit in (
+                ("watchlist", "title", MAX_WATCHLIST_PER_SESSION),
+                ("subscriptions", "name", MAX_SUBSCRIPTIONS_PER_SESSION),
+                ("prefs", "key", 0),
+            ):
+                table = "session_prefs" if section == "prefs" else section
+                for raw in payload.get(section) or ():
+                    if not isinstance(raw, dict):
+                        counters["skipped"] += 1
+                        continue
+                    target = umo or str(raw.get("umo") or "").strip()
+                    label = str(raw.get(column) or "").strip()
+                    if not target or not label:
+                        counters["skipped"] += 1
+                        continue
+                    prior = conn.execute(
+                        f"SELECT * FROM {table} WHERE umo=? AND {column}=?", (target, label)
+                    ).fetchone()
+                    try:
+                        sid = max(0, int(raw.get("subject_id") or 0))
+                        if section == "watchlist":
+                            if not prior and sid:
+                                prior = conn.execute(
+                                    "SELECT * FROM watchlist WHERE umo=? AND subject_id=?",
+                                    (target, sid),
+                                ).fetchone()
+                                if prior:
+                                    label = prior["title"]
+                            data = {
+                                "subject_id": sid,
+                                "status": str(raw.get("status") or "watching"),
+                                "progress": max(0, int(raw.get("progress") or 0)),
+                                "total": max(0, int(raw.get("total") or 0)),
+                                "score": float(raw.get("score") or 0),
+                                "cover": str(raw.get("cover") or ""),
+                                "weekday": int(raw.get("weekday") or 0),
+                                "note": str(raw.get("note") or ""),
+                                "updated_at": time.time(),
+                            }
+                        elif section == "subscriptions":
+                            url = str(raw.get("url") or "").strip()
+                            if not url.startswith(("https://", "http://")):
+                                raise ValueError("无效地址")
+                            data = {
+                                "subject_id": sid,
+                                "url": url,
+                                "enabled": int(bool(raw.get("enabled", True))),
+                                "keywords": _join(raw.get("keywords") or ()),
+                                "excludes": _join(raw.get("excludes") or ()),
+                            }
+                        else:
+                            data = {"value": str(raw.get("value") or "")}
+                            if target != raw.get("umo") and label in {
+                                "push_target",
+                                "webhook_mode",
+                                "webhook_selection",
+                            }:
+                                # 搬家只复制内容，不复制跨群路由。
+                                counters["skipped"] += 1
+                                continue
+                    except (ValueError, TypeError, OverflowError):
+                        counters["skipped"] += 1
+                        continue
+                    action = strategy if prior else "add"
+                    if prior:
+                        if limit and sid and prior["subject_id"] and prior["subject_id"] != sid:
+                            action = "conflict"
+                        elif strategy == "merge":
+                            # 只补空白资料，绝不推进进度、启用订阅或修改来源。
+                            data = {
+                                k: v
+                                for k, v in data.items()
+                                if k
+                                in {
+                                    "subject_id",
+                                    "cover",
+                                    "note",
+                                    "weekday",
+                                    "total",
+                                    "keywords",
+                                    "excludes",
+                                }
+                                and v
+                                and not prior[k]
+                            }
+                            if not data:
+                                action = "skip"
+                    elif (
+                        limit
+                        and conn.execute(
+                            f"SELECT COUNT(*) FROM {table} WHERE umo=?", (target,)
+                        ).fetchone()[0]
+                        >= limit
+                    ):
+                        action = "limit"
+                    if changes is not None:
+                        changes.append(
+                            {"umo": target, "section": section, "name": label, "action": action}
+                        )
+                    if action in {"skip", "conflict", "limit"}:
+                        counters["skipped"] += 1
+                        continue
+                    if prior:
+                        assigns = ",".join(f"{key}=?" for key in data)
+                        conn.execute(
+                            f"UPDATE {table} SET {assigns} WHERE umo=? AND {column}=?",
+                            (*data.values(), target, label),
+                        )
+                    else:
+                        if section == "subscriptions":
+                            data["created_at"] = time.time()
+                        columns = ",".join(data)
+                        values = ",".join("?" for _ in data)
+                        conn.execute(
+                            f"INSERT INTO {table}(umo,{column},{columns}) VALUES(?,?,{values})",
+                            (target, label, *data.values()),
+                        )
+                    counters[section] += 1
+            if preview:
+                conn.execute("ROLLBACK TO import_preview")
+            conn.execute("RELEASE import_preview")
+            return counters
+
+        return await self.atomic(apply)
 
     # -- 统计 ---------------------------------------------------------------
 

@@ -7,13 +7,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..activity import ActivityLog
-from ..config import NexusConfig
+from ..config import NexusConfig, _as_list
 from ..constants import COVER_HERO_EDGE, COVER_THUMB_EDGE
 
 # 「blocked_by」 在本模块里没有调用点，仍从这里再导出一次：base.py 是服务层的门面，
@@ -77,6 +78,7 @@ class Reply:
     card: CardRequest | None = None
     caption: str = ""
     notes: tuple[str, ...] = field(default_factory=tuple)
+    subscription_name: str = ""
 
     @classmethod
     def plain(cls, text: str) -> Reply:
@@ -235,7 +237,8 @@ async def llm_text(
     deps: Deps,
     prompt: str,
     *,
-    provider_id: str = "",
+    provider_id: str | Sequence[str] = "",
+    validator: Callable[[str], bool] | None = None,
     system_prompt: str = "",
     umo: str = "",
     limit: int = 0,
@@ -248,8 +251,9 @@ async def llm_text(
     generate = getattr(deps.context, "llm_generate", None)
     if generate is None or not prompt.strip():
         return ""
-    chosen = provider_id
-    if not chosen:
+    providers = _as_list(provider_id)
+    if not providers:
+        chosen = ""
         getter = getattr(deps.context, "get_current_chat_provider_id", None)
         if getter is not None:
             try:
@@ -260,19 +264,32 @@ async def llm_text(
                 chosen = str(candidate or "")
             except Exception:  # noqa: BLE001
                 chosen = ""
-    try:
-        response = await generate(
-            chat_provider_id=chosen or None,
-            prompt=prompt,
-            system_prompt=system_prompt or None,
-        )
-    except Exception as error:  # noqa: BLE001
-        deps.activity.warn("llm", f"生成失败：{error}")
-        return ""
-    text = str(getattr(response, "completion_text", "") or "").strip()
-    if limit and len(text) > limit:
-        text = text[: limit - 1].rstrip() + "…"
-    return text
+        providers = (chosen,)
+    for index, provider in enumerate(providers, 1):
+        try:
+            response = await asyncio.wait_for(
+                generate(
+                    chat_provider_id=provider or None,
+                    prompt=prompt,
+                    system_prompt=system_prompt or None,
+                ),
+                timeout=getattr(deps.conf, "llm_timeout_seconds", 20),
+            )
+        except Exception as error:  # noqa: BLE001
+            # SDK 异常有时带完整请求，日志仅保留错误类型和常见错误码。
+            reason = "invalid_grant" if "invalid_grant" in str(error) else type(error).__name__
+            deps.activity.warn("llm", f"第 {index} 个供应商调用失败 · {reason}")
+            continue
+        text = str(getattr(response, "completion_text", "") or "").strip()
+        if not text:
+            continue
+        if limit and len(text) > limit:
+            text = text[: limit - 1].rstrip() + "…"
+        if validator and not validator(text):
+            deps.activity.warn("notify", "人格转述集数与本次事件不符，已拦截")
+            continue
+        return text
+    return ""
 
 
 def looks_japanese(text: str) -> bool:

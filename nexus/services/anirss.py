@@ -8,8 +8,7 @@
 * **单向**：只读 ani-rss，绝不回写。下载器的配置是用户的资产，插件没有资格改。
 * **不删**：ani-rss 里删掉的条目，本地只报告成「已失联」，不自动删。
   自动删是不可逆操作，而误配一次地址就可能让整张追番表被清空。
-* **进度只往前**：ani-rss 的 「currentEpisodeNumber」 是「下载到第几集」，
-  用户实际看到哪一集只有插件这边知道，所以取两者较大值。
+* **分开记账**：下载器的集数单独保存，不能据此更改群进度或个人已看。
 
 同步结果走**独立推送链**：只发到 「anirss_sync_targets」 指定的会话，
 绝不混进 RSS 更新那条链 —— 那条链是给「有新集了」用的，同步账目刷进去会吵。
@@ -24,6 +23,7 @@ import json
 import time
 from typing import Any
 
+from .. import journal
 from ..models import Notification, Subscription, WatchItem
 from ..render import build_anirss_card
 from ..sources.anirss import (
@@ -165,7 +165,16 @@ class AniRssSyncService:
 
         report = _Report()
         for session in sessions:
-            await self._apply(session, snapshot, report)
+            local = _Report()
+            await self._apply(session, snapshot, local)
+            await deps.store.kv_set(
+                f"{KV_LAST_RESULT}:{session}",
+                {**local.payload(), "at": time.time(), "origin": origin},
+            )
+            for field in ("added", "updated", "subscribed", "orphans", "failures"):
+                getattr(report, field).extend(getattr(local, field))
+            if conf.anirss_notify_on_change and local.changed:
+                await self._announce(snapshot, local, session, origin=origin)
         await deps.store.kv_set(KV_LAST_SYNC, time.time())
         result = {
             "ok": True,
@@ -179,8 +188,6 @@ class AniRssSyncService:
         }
         await deps.store.kv_set(KV_LAST_RESULT, {k: v for k, v in result.items() if k != "ok"})
         deps.activity.info("anirss", f"{origin}：{report.summary(len(snapshot.active))}")
-        if conf.anirss_notify_on_change and report.changed:
-            await self._announce(snapshot, report, origin=origin)
         return result
 
     async def _apply(self, umo: str, snapshot: AniRssSnapshot, report: _Report) -> None:
@@ -228,29 +235,65 @@ class AniRssSyncService:
         linked = links.get(entry.ani_id) or {}
         current = existing.get(int(linked.get("watch_id") or 0))
         if current is None:
-            current = await deps.store.find_watch(umo, entry.display_title)
-        progress = entry.progress
-        status = "finished" if entry.completed else "watching"
-        if current is not None:
-            # 已看进度只增不减；用户手动标过「已弃坑」也尊重，不被同步覆盖回「在追」。
-            progress = max(progress, current.progress)
-            if current.status == "dropped":
-                status = current.status
+            by_id = [
+                w
+                for w in existing.values()
+                if entry.subject_id and w.subject_id == entry.subject_id
+            ]
+            if len(by_id) > 1:
+                report.failures.append(
+                    f"{entry.display_title}：本群已有多个相同编号的追番，请先核验"
+                )
+                return 0
+            current = (
+                by_id[0]
+                if by_id
+                else next((w for w in existing.values() if w.title == entry.display_title), None)
+            )
+        if (
+            current is not None
+            and current.subject_id
+            and entry.subject_id
+            and entry.subject_id != current.subject_id
+        ):
+            report.failures.append(f"{entry.display_title}：条目 ID 冲突，请核对后重新关联")
+            return 0
+        progress = current.progress if current else 0
+        status = current.status if current else "watching"
         item = WatchItem(
             id=current.id if current else 0,
             umo=umo,
             subject_id=entry.subject_id or (current.subject_id if current else 0),
-            title=entry.display_title,
+            title=current.title if current else entry.display_title,
             status=status,
             progress=progress,
-            total=entry.total or (current.total if current else 0),
-            score=entry.score or (current.score if current else 0.0),
-            cover=entry.cover or (current.cover if current else ""),
-            weekday=entry.weekday or (current.weekday if current else 0),
+            total=(current.total if current else 0) or entry.total,
+            score=(current.score if current else 0.0) or entry.score,
+            cover=(current.cover if current else "") or entry.cover,
+            weekday=(current.weekday if current else 0) or entry.weekday,
             note=current.note if current else "由 ani-rss 同步",
         )
         try:
-            saved = await deps.store.upsert_watch(item)
+            if current:
+                # 不写回旧快照里的群进度、评分、标题、状态或备注，防止同步覆盖同时发生的人工调整。
+                await deps.store.execute(
+                    "UPDATE watchlist SET subject_id=CASE WHEN subject_id=0 THEN ? ELSE subject_id END,"
+                    "total=CASE WHEN total=0 THEN ? ELSE total END,cover=CASE WHEN cover='' THEN ? ELSE cover END,"
+                    "weekday=CASE WHEN weekday=0 THEN ? ELSE weekday END WHERE id=? AND umo=? AND subject_id=?",
+                    (
+                        item.subject_id,
+                        item.total,
+                        item.cover,
+                        item.weekday,
+                        current.id,
+                        umo,
+                        current.subject_id,
+                    ),
+                )
+                saved = item
+            else:
+                saved = await deps.store.upsert_watch(item, create_only=True)
+            existing[saved.id] = saved
         except ValueError as error:
             # 超出会话上限是可预期的业务错误，逐条记账后继续，不要中断整轮。
             report.failures.append(f"{entry.display_title}：{error}")
@@ -258,8 +301,29 @@ class AniRssSyncService:
         except Exception as error:  # noqa: BLE001 - 单条写失败不该拖垮整轮同步
             report.failures.append(f"{entry.display_title}：{error}")
             return 0
+        prior = await deps.store.query(
+            "SELECT episode FROM episode_facts WHERE umo=? AND source='anirss' AND title=? ORDER BY at DESC LIMIT 1",
+            (umo, item.title),
+        )
+        if entry.progress:
+            await deps.store.atomic(
+                lambda c: journal.fact(
+                    c,
+                    umo=umo,
+                    source="anirss",
+                    uid=journal.event_id(entry.ani_id, entry.progress),
+                    subject_id=item.subject_id,
+                    title=item.title,
+                    episode=entry.progress,
+                    detail="下载器报告进度，未推测缺失集数",
+                )
+            )
         if current is None:
             report.added.append(entry.display_title)
+        elif entry.progress and (not prior or prior[0]["episode"] != entry.progress):
+            report.updated.append(
+                f"{entry.display_title} · 下载器 {entry.progress}/{entry.total or '?'}"
+            )
         elif (current.progress, current.total, current.status) != (
             saved.progress,
             saved.total,
@@ -277,7 +341,13 @@ class AniRssSyncService:
 
         deps = self._deps
         try:
-            before = await deps.store.find_subscription(umo, entry.display_title)
+            current = await deps.store.list_subscriptions(umo)
+            by_id = next(
+                (s for s in current if s.subject_id and s.subject_id == entry.subject_id), None
+            )
+            if by_id:
+                return by_id.id
+            before = next((s for s in current if s.name == entry.display_title), None)
             saved = await deps.store.add_subscription(
                 Subscription(
                     id=0,
@@ -288,7 +358,8 @@ class AniRssSyncService:
                     subject_id=entry.subject_id,
                     keywords=entry.match,
                     excludes=entry.exclude,
-                )
+                ),
+                create_only=True,
             )
         except ValueError as error:
             report.failures.append(f"{entry.display_title}（订阅）：{error}")
@@ -304,12 +375,11 @@ class AniRssSyncService:
     # 同步结果通知（独立链）
     # ------------------------------------------------------------------
     async def _announce(
-        self, snapshot: AniRssSnapshot, report: _Report, *, origin: str = "同步"
+        self, snapshot: AniRssSnapshot, report: _Report, session: str, *, origin: str = "同步"
     ) -> None:
-        deps = self._deps
         if self._notifier is None:
             return
-        targets = self._notifier.resolve_targets(deps.conf.anirss_sync_targets)
+        targets = self._notifier.resolve_targets((session,))
         if not targets:
             return
         notification = Notification(
@@ -323,7 +393,7 @@ class AniRssSyncService:
     # ------------------------------------------------------------------
     # 状态 / 自检 / 卡片
     # ------------------------------------------------------------------
-    async def status(self) -> dict[str, Any]:
+    async def status(self, umo: str = "") -> dict[str, Any]:
         """给 WebUI 和 「/anirss」 用的状态字典。不触发写库。"""
 
         deps = self._deps
@@ -340,9 +410,13 @@ class AniRssSyncService:
             "error": self._last_error,
             **source.describe(),
         }
-        payload["last_at"] = float(await deps.store.kv_get(KV_LAST_SYNC, 0.0) or 0.0)
-        payload["last_result"] = await deps.store.kv_get(KV_LAST_RESULT, {}) or {}
-        payload["synced"] = len(await deps.store.list_anirss_links())
+        result_key = f"{KV_LAST_RESULT}:{umo}" if umo else KV_LAST_RESULT
+        payload["last_result"] = await deps.store.kv_get(result_key, {}) or {}
+        last = (
+            payload["last_result"].get("at") if umo else await deps.store.kv_get(KV_LAST_SYNC, 0.0)
+        )
+        payload["last_at"] = float(last or 0.0)
+        payload["synced"] = len(await deps.store.list_anirss_links(umo))
         if not source.configured:
             payload["error"] = payload["error"] or "还没配置 ani-rss 地址或密钥"
             return payload
@@ -395,9 +469,17 @@ class AniRssSyncService:
 
         deps = self._deps
         conf = deps.conf
-        payload = await self.status()
+        payload = await self.status(umo)
         theme, _ = await style_for(deps, umo)
-        items = payload.get("items") or []
+        links = await deps.store.list_anirss_links(umo)
+        ids = {str(row["ani_id"]) for row in links}
+        items = [item for item in payload.get("items") or () if str(item["ani_id"]) in ids]
+        payload.update(
+            base="当前会话",
+            targets=[umo],
+            total=len(items),
+            active=sum(bool(i["enabled"]) for i in items),
+        )
         entries = [
             (str(row["title"]), str(row["summary"]), _tail(row)) for row in items[:LIST_LIMIT]
         ]
@@ -407,7 +489,7 @@ class AniRssSyncService:
         status["last_label"] = f"上次{origin}"
         status["last_at_label"] = _stamp(float(payload.get("last_at") or 0.0))
         status["direction"] = _direction(conf)
-        status["targets_label"] = "、".join(conf.anirss_sync_targets) or "未指定"
+        status["targets_label"] = "当前会话"
         status["note"] = payload.get("error") or (
             f"另有 {len(items) - LIST_LIMIT} 条没展示" if len(items) > LIST_LIMIT else ""
         )
@@ -470,7 +552,7 @@ class _Report:
         out: list[str] = []
         for label, rows in (
             ("新增追番", self.added),
-            ("进度更新", self.updated),
+            ("下载器更新", self.updated),
             ("新建订阅", self.subscribed),
         ):
             if rows:

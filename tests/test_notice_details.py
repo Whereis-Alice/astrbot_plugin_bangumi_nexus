@@ -19,7 +19,10 @@ from nexus.sources.bangumi import BangumiSource
 def deps_for(limit=3):
     return SimpleNamespace(
         conf=NexusConfig(
-            notify_character_limit=limit, persona_reply_enabled=False, show_watch_text=False
+            compact_notices=False,
+            notify_character_limit=limit,
+            persona_reply_enabled=False,
+            show_watch_text=False,
         ),
         activity=ActivityLog(),
         matcher=SimpleNamespace(

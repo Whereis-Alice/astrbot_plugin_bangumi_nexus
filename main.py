@@ -30,7 +30,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.message.message_event_result import MessageChain
 
-from .nexus import catalog
+from .nexus import catalog, journal
 from .nexus.activity import ActivityLog
 from .nexus.config import NexusConfig, load_config
 from .nexus.constants import (
@@ -62,14 +62,17 @@ from .nexus.services.base import (
 )
 from .nexus.services.diagnostics import DiagnosticsService
 from .nexus.services.gacha import GachaService
+from .nexus.services.identity import choose_subject
 from .nexus.services.matcher import Matcher
 from .nexus.services.notifier import Notifier
+from .nexus.services.personal import member_key
 from .nexus.services.picker import PICK_NOTE
 from .nexus.services.scheduler import Scheduler
 from .nexus.services.search import SearchService
-from .nexus.services.subscriptions import RAW_NOTE, SubscriptionService
+from .nexus.services.subscriptions import RAW_NOTE, SubscriptionService, split_target
 from .nexus.services.watchlist import WatchlistService
 from .nexus.services.webhook import WebhookService
+from .nexus.settings import migrate_settings, write_patch
 from .nexus.sources.bangumi import TYPE_ANIME, TYPE_BOOK
 from .nexus.sources.hub import SourceHub
 from .nexus.store import Store
@@ -104,6 +107,7 @@ class BangumiNexusPlugin(Star):
     ) -> None:
         super().__init__(context)
         self._config = config
+        self._save_migration = migrate_settings(config)
         self._themes = theme_keys()
         self._registered_routes: list[str] = []
         self._webhook_route_mounted = ""
@@ -179,6 +183,9 @@ class BangumiNexusPlugin(Star):
     # 生命周期
     # ------------------------------------------------------------------
     async def initialize(self) -> None:
+        if self._save_migration and self._config_writable():
+            await self._save_settings()
+            self._save_migration = False
         await self._store.initialize()
         self._scheduler.start()
         listening = await self._listener.start() if self._listener is not None else False
@@ -243,13 +250,15 @@ class BangumiNexusPlugin(Star):
         config = self._config
         if not self._config_writable():
             raise RuntimeError("当前宿主没有提供可写的插件配置对象")
-        for key, value in patch.items():
-            config[str(key)] = value  # type: ignore[index]
-        save = getattr(config, "save_config", None)
-        outcome = save() if callable(save) else None
+        write_patch(config, patch)
+        await self._save_settings()
+        return await self._sync_runtime()
+
+    async def _save_settings(self) -> None:
+        save = getattr(self._config, "save_config_async", None) or self._config.save_config
+        outcome = save()
         if inspect.isawaitable(outcome):
             await outcome
-        return await self._sync_runtime()
 
     async def _sync_runtime(self) -> dict[str, Any]:
         """把最新配置推给各个有状态的组件，返回做了哪些动作（给 WebUI 回显）。"""
@@ -274,12 +283,9 @@ class BangumiNexusPlugin(Star):
             actions["bangumi_token"] = "已更新"
         self._matcher.set_mikan_base(conf.mikan_base)
 
-        if conf.push_enabled or conf.rss_enabled or conf.anime1_enabled:
-            self._scheduler.start()
-            actions["scheduler"] = "运行中"
-        elif self._scheduler.running:
-            await self._scheduler.stop()
-            actions["scheduler"] = "已停止"
+        # 群日程、个人同步与失败重投独立于全站日历、RSS 和 anime1。
+        self._scheduler.start()
+        actions["scheduler"] = "运行中"
 
         actions["listener"] = await self._resync_listener(conf)
         return actions
@@ -532,6 +538,13 @@ class BangumiNexusPlugin(Star):
         """常规回复：交给框架发送，不关心消息 id。"""
 
         components = await self._compose(reply, conf=conf, extra=extra)
+        if components and PICK_NOTE in reply.notes:
+            message_id = await self._send_capture(event, components)
+            if message_id:
+                self._deps.picker.note_message(
+                    event.unified_msg_origin, message_id, str(event.get_sender_id()), reply.notes[1]
+                )
+            return None
         return event.chain_result(components) if components else None
 
     async def _send_capture(self, event: AstrMessageEvent, components: list[Any]) -> str:
@@ -807,9 +820,9 @@ class BangumiNexusPlugin(Star):
     # ------------------------------------------------------------------
     @staticmethod
     def _today_index() -> int:
-        """ISO 周几（周一=1 … 周日=7），跟 Bot 所在机器的本地时区一致。"""
+        """ISO 周几（周一=1 … 周日=7），按北京时间展示。"""
 
-        return datetime.now().isoweekday()
+        return datetime.now(journal.CST).isoweekday()
 
     @filter.command("calendar", alias={"每日放送"}, priority=10)
     async def cmd_calendar(self, event: AstrMessageEvent):
@@ -890,15 +903,10 @@ class BangumiNexusPlugin(Star):
     async def _push_now(self, umo: str, conf: NexusConfig) -> Reply:
         """立刻跑一次每日播报，并把结果说清楚。"""
 
-        targets = await self._scheduler.push_targets()
-        if not targets:
-            return Reply.plain(
-                "还没有任何推送目标。两种办法：\n"
-                "· 管理员在插件配置里填 push_targets\n"
-                f"· 在想收播报的群里发 {self._command_prefix()}日历订阅 开"
-            )
-        sent = await self._scheduler.run_daily(targets=targets)
-        return Reply.plain(f"每日播报已发出：成功 {sent} / 目标 {len(targets)}")
+        sent = await self._scheduler.run_daily(targets=(umo,))
+        return Reply.plain(
+            "本会话已收到今日播报。" if sent else "本会话未发送，请检查日历筛选条件和投递状态。"
+        )
 
     async def _status_reply(self, umo: str, conf: NexusConfig) -> Reply:
         """推送与订阅的运行状态，复用订阅服务的排版。"""
@@ -918,15 +926,24 @@ class BangumiNexusPlugin(Star):
             event.stop_event()
             return
 
-        async def call(umo: str, conf: NexusConfig) -> tuple[Reply, str]:
-            reply, match = await self._watchlist.add(umo, query)
-            if match is None:
-                return reply, ""
-            # 顺手开一个「回序号订阅」的会话，提示文本跟在追番卡后面一起发
-            return reply, await self._subs.offer_from_match(umo, match)
+        async def call(umo: str, conf: NexusConfig) -> Reply:
+            resolved, choices = await choose_subject(
+                self._deps, umo, str(event.get_sender_id()), query, "subject_watch"
+            )
+            if choices:
+                return choices
+            return await self._add_follow(umo, resolved)
 
         async for item in self._serve(event, "追番", call, busy=BUSY_SEARCH):
             yield item
+
+    async def _add_follow(self, umo: str, query: str) -> Reply:
+        reply, match = await self._watchlist.add(umo, query)
+        if match and match.subject:
+            current = await self._store.find_watch(umo, str(match.subject.id))
+            if current:
+                await self._scheduler.tracking.prime(current)
+        return reply
 
     @filter.command("弃坑", priority=10)
     async def cmd_watch_drop(self, event: AstrMessageEvent):
@@ -942,7 +959,7 @@ class BangumiNexusPlugin(Star):
         ):
             yield item
 
-    @filter.command("追番列表", alias={"我的追番"}, priority=10)
+    @filter.command("追番列表", alias={"本群追番"}, priority=10)
     async def cmd_watch_list(self, event: AstrMessageEvent):
         """本会话的追番进度总览。"""
 
@@ -955,19 +972,19 @@ class BangumiNexusPlugin(Star):
         ):
             yield item
 
-    @filter.command("看到", priority=10)
+    @filter.command("群进度", priority=10)
     async def cmd_watch_progress(self, event: AstrMessageEvent):
-        """更新追番进度：「看到 迷宫饭 12」。"""
+        """更新群追番进度：「群进度 迷宫饭 12」。"""
 
         tokens = self._args(event).split()
         if len(tokens) < 2:
-            yield event.plain_result(self._usage("看到"))
+            yield event.plain_result(self._usage("群进度"))
             event.stop_event()
             return
         name = " ".join(tokens[:-1])
         episode = tokens[-1]
         async for item in self._serve(
-            event, "看到", lambda umo, conf: self._watchlist.progress(umo, name, episode)
+            event, "群进度", lambda umo, conf: self._watchlist.progress(umo, name, episode)
         ):
             yield item
 
@@ -983,6 +1000,156 @@ class BangumiNexusPlugin(Star):
         value = tokens[1].strip() if len(tokens) > 1 else ""
         return action, value
 
+    async def _member_command(self, event: AstrMessageEvent, action: str) -> Reply:
+        umo = event.unified_msg_origin
+        args = self._args(event)
+        if action == "今日追番表":
+            if args and args not in {"状态", "设置"} and not self._can_manage(event):
+                return Reply.plain("设置群日程需要群管理员或机器人管理员权限。")
+            return await self._scheduler.tracking.command(umo, args)
+        if action == "提醒记录":
+            return Reply.plain(await self._history_text(umo, args))
+        member = member_key(umo, str(event.get_sender_id() or ""))
+        personal = self._scheduler.personal
+        if action == "绑定Bangumi":
+            return await personal.bind(member, args)
+        if action == "解绑Bangumi":
+            return await personal.unbind(member, args)
+        if action == "同步Bangumi":
+            count, changed = await personal.sync(member)
+            return Reply.plain(f"已同步 {count} 部动画，{changed} 部进度变化。")
+        if action == "我的追番":
+            return await personal.overview(member, umo, args)
+        if action == "个人追番":
+            return await personal.manual(member, umo, args)
+        if action == "看到":
+            parts = args.rsplit(maxsplit=1)
+            if len(parts) != 2:
+                return Reply.plain(self._usage("看到"))
+            return await personal.manual(member, umo, parts[0], parts[1])
+        if action == "待看":
+            return await personal.waiting(member, umo)
+        return await personal.weekly(member, umo, args)
+
+    @staticmethod
+    def _can_manage(event: AstrMessageEvent) -> bool:
+        if event.is_admin() or not event.get_group_id():
+            return True
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        sender = raw.get("sender") if isinstance(raw, Mapping) else getattr(raw, "sender", None)
+        role = sender.get("role") if isinstance(sender, Mapping) else getattr(sender, "role", None)
+        return role in {"admin", "owner"}
+
+    async def _history_text(self, umo: str, query: str) -> str:
+        rows = await journal.history(self._store, umo, query, 40)
+        lines = []
+        for row in rows:
+            if row["channel"] == "personal":
+                continue
+            when = datetime.fromtimestamp(row["updated"], journal.CST).strftime("%m-%d %H:%M")
+            label = journal.STATES.get(row["state"], row["state"])
+            if row["reason"]:
+                label += " · " + row["reason"]
+            lines.append(f"{when} · {row['title']} · {label}")
+            if len(lines) == 8:
+                break
+        return "\n".join(["本群提醒记录", *lines]) if lines else "本会话暂无相关提醒记录。"
+
+    @filter.command("今日追番表", alias={"本群今天"}, priority=10)
+    async def cmd_group_today(self, event: AstrMessageEvent):
+        """查看或设置当前群当天有正片放送的追番，默认关闭自动发送。"""
+        async for item in self._serve(
+            event, "今日追番表", lambda umo, conf: self._member_command(event, "今日追番表")
+        ):
+            yield item
+
+    @filter.command("提醒记录", priority=10)
+    async def cmd_notice_history(self, event: AstrMessageEvent):
+        """查看本会话最近的放送、资源与投递状态。"""
+        async for item in self._serve(
+            event, "提醒记录", lambda umo, conf: self._member_command(event, "提醒记录")
+        ):
+            yield item
+
+    @filter.command("绑定Bangumi", alias={"绑定bangumi", "绑定BGM"}, priority=10)
+    async def cmd_personal_bind(self, event: AstrMessageEvent):
+        """关联公开动画收藏，首次导入不计入周报。"""
+        async for item in self._serve(
+            event, "绑定Bangumi", lambda umo, conf: self._member_command(event, "绑定Bangumi")
+        ):
+            yield item
+
+    @filter.command("同步Bangumi", alias={"同步bangumi", "同步BGM"}, priority=10)
+    async def cmd_personal_sync(self, event: AstrMessageEvent):
+        """更新本人的公开收藏与已看集数。"""
+        async for item in self._serve(
+            event, "同步Bangumi", lambda umo, conf: self._member_command(event, "同步Bangumi")
+        ):
+            yield item
+
+    @filter.command("解绑Bangumi", alias={"解绑bangumi", "解绑BGM"}, priority=10)
+    async def cmd_personal_unbind(self, event: AstrMessageEvent):
+        """清理本人的同步数据和周报订阅。"""
+        async for item in self._serve(
+            event, "解绑Bangumi", lambda umo, conf: self._member_command(event, "解绑Bangumi")
+        ):
+            yield item
+
+    @filter.command("个人追番", priority=10)
+    async def cmd_personal_add(self, event: AstrMessageEvent):
+        """加入本人本地清单，不改变群追番。"""
+        async for item in self._serve(
+            event, "个人追番", lambda umo, conf: self._member_command(event, "个人追番")
+        ):
+            yield item
+
+    @filter.command("我的追番", alias={"个人追番列表"}, priority=10)
+    async def cmd_personal_list(self, event: AstrMessageEvent):
+        """查看本人的 Bangumi 和本地记录。"""
+        async for item in self._serve(
+            event, "我的追番", lambda umo, conf: self._member_command(event, "我的追番")
+        ):
+            yield item
+
+    @filter.command("看到", priority=10)
+    async def cmd_personal_progress(self, event: AstrMessageEvent):
+        """修改本人的本地进度，已关联的条目遵循 Bangumi。"""
+        async for item in self._serve(
+            event, "看到", lambda umo, conf: self._member_command(event, "看到")
+        ):
+            yield item
+
+    @filter.command("待看", alias={"我的待看"}, priority=10)
+    async def cmd_personal_waiting(self, event: AstrMessageEvent):
+        """根据当前群的逐集记录查看下一集和缺口。"""
+        async for item in self._serve(
+            event, "待看", lambda umo, conf: self._member_command(event, "待看")
+        ):
+            yield item
+
+    @filter.command("个人追番周报", alias={"追番周报", "我的周报"}, priority=10)
+    async def cmd_personal_week(self, event: AstrMessageEvent):
+        """查看个人周报。开启后在当前群公开上周观看变化。"""
+        async for item in self._serve(
+            event, "个人追番周报", lambda umo, conf: self._member_command(event, "个人追番周报")
+        ):
+            yield item
+
+    @filter.llm_tool(name="get_nexus_waiting")
+    async def tool_waiting(self, event: AstrMessageEvent) -> str:
+        """仅在当前用户明确询问自己的待看、下一集或缺集时，查询他本人与本群的记录。"""
+        member = member_key(event.unified_msg_origin, str(event.get_sender_id() or ""))
+        return (await self._scheduler.personal.waiting(member, event.unified_msg_origin)).text
+
+    @filter.llm_tool(name="get_nexus_notice_history")
+    async def tool_notice_history(self, event: AstrMessageEvent, title: str = "") -> str:
+        """查询本群最近的提醒状态，回答为何没有收到更新。平台接受不代表成员已读。
+
+        Args:
+            title(string): 可选的番名，不限制时留空。
+        """
+        return await self._history_text(event.unified_msg_origin, title)
+
     @filter.command("sub", priority=10)
     async def cmd_sub_add(self, event: AstrMessageEvent):
         """订阅一个更新源；只给番名时会先列出字幕组让你回序号。"""
@@ -992,23 +1159,16 @@ class BangumiNexusPlugin(Star):
             yield event.plain_result(self._usage("sub"))
             event.stop_event()
             return
-        umo = event.unified_msg_origin
 
-        async def worker() -> Any:
-            conf = await self._session_config(umo)
-            reply = await self._subs.add(umo, args)
-            if PICK_NOTE not in reply.notes:
-                return await self._emit(event, reply, conf=conf)
-            # 选源列表要能事后撤回，所以自己发、自己记消息 id
-            components = await self._compose(reply, conf=conf)
-            if not components:
-                return None
-            message_id = await self._send_capture(event, components)
-            if message_id:
-                self._deps.picker.note_message(umo, message_id)
-            return None
+        async def call(umo: str, conf: NexusConfig) -> Reply:
+            sender = str(event.get_sender_id())
+            query, url = split_target(args)
+            if url:
+                return await self._subs.add(umo, args, sender=sender)
+            resolved, choices = await choose_subject(self._deps, umo, sender, query, "subject_sub")
+            return choices or await self._subs.add(umo, resolved, sender=sender)
 
-        async for item in self._run(event, worker, action="sub", busy=BUSY_SEARCH):
+        async for item in self._serve(event, "sub", call, busy=BUSY_SEARCH):
             yield item
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1)
@@ -1021,13 +1181,44 @@ class BangumiNexusPlugin(Star):
         """
 
         umo = event.unified_msg_origin
-        hit = self._deps.picker.resolve(umo, event.message_str or "")
+        picker = self._deps.picker
+        sender = str(event.get_sender_id() or "")
+        content = (event.message_str or "").strip()
+        if not sender:
+            return
+        if not picker.list_for(umo, sender):
+            if content.lstrip("/").startswith("选源 "):
+                yield event.plain_result("找不到你的有效选源卡。请重新发送 /sub 番名。")
+                event.stop_event()
+            return
+        reference = next((str(c.id) for c in event.get_messages() if isinstance(c, Comp.Reply)), "")
+        if content in {"取消选源", "取消选择"}:
+            for pending in picker.list_for(umo, sender):
+                picker.drop(umo, sender, code=pending.code)
+            yield event.plain_result("已结束选择，现有追番和订阅保持不变。")
+            event.stop_event()
+            return
+        hit = picker.resolve(umo, content, sender, reference)
         if hit is None:
+            if content.lstrip("/").startswith("选源 ") or (
+                content.isdecimal() and len(picker.list_for(umo, sender)) > 1
+            ):
+                yield event.plain_result(
+                    "请引用对应卡片，或按卡上的短码回复，例如「选源 AB12 2」。"
+                )
+                event.stop_event()
             return
         session, option = hit
         try:
             conf = await self._session_config(umo)
-            reply = await self._subs.choose(umo, option.index)
+            if session.kind.startswith("subject_"):
+                picker.drop(umo, sender, code=session.code)
+                if session.kind == "subject_watch":
+                    reply = await self._add_follow(umo, option.url)
+                else:
+                    reply = await self._subs.add(umo, option.url, sender=sender)
+            else:
+                reply = await self._subs.choose(umo, option.index, sender=sender, code=session.code)
             await self._recall(event, session.message_ids)
             result = await self._emit(event, reply, conf=conf)
         except Exception:  # noqa: BLE001 - 选源兜底，异常不能让消息处理链崩掉
@@ -1064,9 +1255,17 @@ class BangumiNexusPlugin(Star):
 
     @filter.command("sub_exclude", alias={"排除词"}, priority=10)
     async def cmd_sub_exclude(self, event: AstrMessageEvent):
-        """管理全局排除项：命中的发布直接丢掉。"""
+        """管理本会话的资源排除项。"""
 
         args = self._args(event)
+        if (
+            args
+            and args.split(maxsplit=1)[0].lower() not in {"preset", "list", "列表", "预设"}
+            and not self._can_manage(event)
+        ):
+            yield event.plain_result("修改本群设置需要群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
         async for item in self._serve(
             event, "sub_exclude", lambda umo, conf: self._subs.excludes(umo, args)
         ):
@@ -1090,6 +1289,10 @@ class BangumiNexusPlugin(Star):
     async def cmd_sub_stop(self, event: AstrMessageEvent):
         """暂停本会话的全部订阅推送（订阅本身还留着）。"""
 
+        if not self._can_manage(event):
+            yield event.plain_result("批量调整本群订阅需要群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
         async for item in self._serve(
             event, "sub_stop", lambda umo, conf: self._subs.set_enabled(umo, False)
         ):
@@ -1120,6 +1323,10 @@ class BangumiNexusPlugin(Star):
     async def cmd_sub_activate(self, event: AstrMessageEvent):
         """恢复本会话的全部订阅推送。"""
 
+        if not self._can_manage(event):
+            yield event.plain_result("批量调整本群订阅需要群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
         async for item in self._serve(
             event, "activate_subs", lambda umo, conf: self._subs.set_enabled(umo, True)
         ):
@@ -1129,6 +1336,10 @@ class BangumiNexusPlugin(Star):
     async def cmd_sub_deactivate(self, event: AstrMessageEvent):
         """暂停本会话的全部订阅推送，与 「sub_stop」 等价。"""
 
+        if not self._can_manage(event):
+            yield event.plain_result("批量调整本群订阅需要群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
         async for item in self._serve(
             event, "deactivate_subs", lambda umo, conf: self._subs.set_enabled(umo, False)
         ):
@@ -1141,6 +1352,10 @@ class BangumiNexusPlugin(Star):
         用显式参数二次确认而不是 「session_waiter」：等待态会吃掉用户的下一条消息，
         在群里体验很差，而且插件重载时等待态会丢。
         """
+        if not self._can_manage(event):
+            yield event.plain_result("此操作需群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
 
         args = self._args(event).lower()
         if args not in {"确认", "confirm", "yes", "y"}:
@@ -1158,6 +1373,10 @@ class BangumiNexusPlugin(Star):
     @filter.command("sub_export", priority=10)
     async def cmd_sub_export(self, event: AstrMessageEvent):
         """导出订阅与追番为 JSON，方便迁移或备份。"""
+        if not self._can_manage(event):
+            yield event.plain_result("此操作需群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
 
         async for item in self._serve(
             event, "sub_export", lambda umo, conf: self._subs.export(umo)
@@ -1167,6 +1386,10 @@ class BangumiNexusPlugin(Star):
     @filter.command("sub_import", priority=10)
     async def cmd_sub_import(self, event: AstrMessageEvent):
         """从 「sub_export」 的 JSON 恢复订阅与追番。"""
+        if not self._can_manage(event):
+            yield event.plain_result("此操作需群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
 
         raw = self._args(event)
         if not raw:
@@ -1183,6 +1406,10 @@ class BangumiNexusPlugin(Star):
         """查看或设置本会话的卡片主题与渲染器。"""
 
         action, value = self._action_value(self._args(event))
+        if action and action != "get" and not self._can_manage(event):
+            yield event.plain_result("修改本群设置需要群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
         async for item in self._serve(
             event, "sub_profile", lambda umo, conf: self._subs.profile(umo, action, value)
         ):
@@ -1191,6 +1418,10 @@ class BangumiNexusPlugin(Star):
     @filter.command("sub_session", priority=10)
     async def cmd_sub_session(self, event: AstrMessageEvent):
         """查看或改写本会话的推送落点（把更新转发到别的群）。"""
+        if not self._can_manage(event):
+            yield event.plain_result("此操作需群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
 
         action, value = self._action_value(self._args(event))
         async for item in self._serve(
@@ -1203,6 +1434,10 @@ class BangumiNexusPlugin(Star):
         """本会话自助开关每日新番播报。"""
 
         switch = self._args(event)
+        if switch and not self._can_manage(event):
+            yield event.plain_result("修改本群设置需要群管理员或机器人管理员权限。")
+            event.stop_event()
+            return
         async for item in self._serve(
             event, "日历订阅", lambda umo, conf: self._subs.daily(umo, switch)
         ):
@@ -1251,16 +1486,16 @@ class BangumiNexusPlugin(Star):
             yield item
 
     async def _anirss_sync(self, umo: str, conf: NexusConfig) -> Reply:
-        """手动同步一次。目标会话缺省时就地用当前会话，免得管理员在群里点了没反应。"""
+        """手动同步只写入当前会话，自动同步名单由定时任务读取。"""
 
-        targets = conf.anirss_sync_targets or (umo,)
+        targets = (umo,)
         result = await self._anirss.sync(targets=tuple(targets), force=True)
         if not result.get("ok"):
             return Reply.plain(f"ani-rss 同步失败：{result.get('error') or '未知原因'}")
         return Reply.plain(
             "ani-rss 同步完成\n"
             f"· 远端条目 {result.get('total', 0)} / 在追 {result.get('active', 0)}\n"
-            f"· 新增追番 {result.get('added', 0)} · 更新进度 {result.get('updated', 0)}"
+            f"· 新增追番 {result.get('added', 0)} · 下载记录更新 {result.get('updated', 0)}"
             f" · 建订阅 {result.get('subscribed', 0)}\n"
             f"· 会话 {'、'.join(result.get('sessions') or ()) or '无'}"
         )

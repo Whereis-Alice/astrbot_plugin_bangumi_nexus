@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import quote
 
-from ..catalog import alias_count, category_count, command_count
+from ..catalog import alias_count, all_commands, category_count, command_count
 from ..catalog import payload as catalog_payload
 from ..config import GACHA_SOURCES, RENDERERS, SORT_KEYS, NexusConfig
 from ..config import SECRET_KEYS as CONFIG_SECRET_KEYS
@@ -43,7 +43,6 @@ from ..constants import (
     PLUGIN_BRAND,
     PLUGIN_DISPLAY_NAME,
     PLUGIN_NAME,
-    PLUGIN_ROOT,
     PLUGIN_VERSION,
     REPO_URL,
     SOURCES,
@@ -51,8 +50,11 @@ from ..constants import (
 )
 from ..models import Subject, Subscription, WatchItem
 from ..render import (
+    CARD_WIDTH,
+    HELP_CARD_WIDTH,
     build_help_card,
     build_notice_card,
+    build_picker_card,
     build_search_card,
     build_watchlist_card,
     resolve_theme,
@@ -76,6 +78,7 @@ from ..services.base import (
 )
 from ..services.diagnostics import DiagnosticsService
 from ..services.gacha import GachaService
+from ..services.groups import GROUP_DEFAULTS, GroupDirectory, display
 from ..services.notifier import Notifier
 from ..services.scheduler import Scheduler
 from ..services.search import SearchService
@@ -88,6 +91,9 @@ from ..services.watchlist import (
     WatchlistService,
 )
 from ..services.webhook import WebhookAuthError, WebhookService
+from ..settings import FIELDS, GROUPS
+from ..sources.mikan import feed_ids
+from .groups import GroupAdmin, change, checked_row
 from .listener import WebhookListener
 
 # 界面偏好（主题、密度、当前 tab）存后端：Dashboard 把插件页放在 sandbox iframe 里，
@@ -103,7 +109,7 @@ SECRET_KEYS = CONFIG_SECRET_KEYS
 LOG_LIMIT = 200
 
 # 预览卡片支持的示例种类。
-PREVIEW_KINDS = ("help", "search", "watchlist", "notice")
+PREVIEW_KINDS = ("help", "search", "watchlist", "notice", "picker", "today", "weekly")
 
 PREF_KEYS = (PREF_THEME, PREF_RENDERER, PREF_TEMPLATE, PREF_DAILY, PREF_TARGET, PREF_EXCLUDES)
 
@@ -124,20 +130,7 @@ class NexusWebError(Exception):
 # ---------------------------------------------------------------------------
 
 
-def _load_schema() -> dict[str, dict[str, Any]]:
-    """读 「_conf_schema.json」。读不到就返回空表，WebUI 只是少了配置 tab。"""
-
-    try:
-        text = (PLUGIN_ROOT / "_conf_schema.json").read_text(encoding="utf-8-sig")
-        data = json.loads(text)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, Mapping):
-        return {}
-    return {str(key): dict(value) for key, value in data.items() if isinstance(value, Mapping)}
-
-
-CONF_SCHEMA = _load_schema()
+CONF_SCHEMA = FIELDS
 
 # 部分配置项在 UI 上更适合用下拉框，而 AstrBot 的 schema 没有 enum 字段，
 # 于是在这里补一张候选表。键名对齐 schema。
@@ -149,129 +142,8 @@ _CHOICES: dict[str, tuple[str, ...]] = {
 }
 
 # 配置项分组，决定 WebUI 里的显示顺序与折叠分区。
-CONF_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    (
-        "render",
-        "卡片与渲染",
-        (
-            "card_theme",
-            "card_renderer",
-            "card_width",
-            "notify_character_limit",
-            "show_watch_text",
-            "long_reply_as_card",
-        ),
-    ),
-    (
-        "network",
-        "网络与缓存",
-        (
-            "bangumi_access_token",
-            "user_agent",
-            "proxy",
-            "http_timeout_seconds",
-            "http_max_retries",
-            "cache_ttl_minutes",
-            "max_concurrency",
-        ),
-    ),
-    (
-        "search",
-        "搜索与匹配",
-        ("search_max_results", "enable_cross_match", "translate_summary", "translate_provider_id"),
-    ),
-    (
-        "push",
-        "每日播报",
-        (
-            "push_enabled",
-            "push_time",
-            "push_targets",
-            "push_max_items",
-            "push_sort_by",
-            "push_sort_order",
-            "push_min_score",
-            "push_min_doing",
-            "push_only_watchlist",
-        ),
-    ),
-    (
-        "persona",
-        "人格转述",
-        (
-            "persona_reply_enabled",
-            "persona_id",
-            "persona_provider_id",
-            "persona_instruction",
-            "persona_max_chars",
-            "persona_fallback_line",
-        ),
-    ),
-    (
-        "rss",
-        "RSS 订阅",
-        (
-            "rss_enabled",
-            "rss_interval_minutes",
-            "rss_max_items_per_poll",
-            "rss_pick_source",
-            "rss_first_poll_silent",
-            "rss_history_days",
-            "global_excludes",
-            "rss_episode_dedup",
-            "rss_episode_dedup_window_hours",
-            "rss_episode_prefer",
-            "rss_auto_progress",
-            "rsshub_base",
-            "mikan_base",
-        ),
-    ),
-    (
-        "webhook",
-        "Webhook 接入",
-        (
-            "webhook_enabled",
-            "webhook_path",
-            "webhook_token",
-            "webhook_port",
-            "webhook_bind",
-            "webhook_notify_watchers",
-            "webhook_auto_progress",
-            "webhook_auto_watch",
-            "webhook_silent_kinds",
-            "webhook_targets",
-            "dedup_window_seconds",
-        ),
-    ),
-    ("anime1", "在线观看索引", ("anime1_enabled", "anime1_refresh_hours")),
-    (
-        "delivery",
-        "消息投递",
-        (
-            "default_platform_id",
-            "send_max_retries",
-            "send_retry_delay_seconds",
-            "send_concurrency",
-        ),
-    ),
-    (
-        "anirss",
-        "ani-rss 同步",
-        (
-            "anirss_enabled",
-            "anirss_base",
-            "anirss_api_key",
-            "anirss_username",
-            "anirss_password",
-            "anirss_sync_interval_minutes",
-            "anirss_sync_targets",
-            "anirss_sync_watchlist",
-            "anirss_sync_subscriptions",
-            "anirss_notify_on_change",
-            "anirss_verify_tls",
-        ),
-    ),
-    ("misc", "其它", ("gacha_source", "webui_enabled", "webui_theme")),
+CONF_GROUPS = tuple(
+    (group, entry["description"], tuple(entry["items"])) for group, entry in GROUPS.items()
 )
 
 
@@ -307,6 +179,7 @@ def _field_payload(name: str, entry: Mapping[str, Any]) -> dict[str, Any]:
         "hint": str(entry.get("hint") or ""),
         "default": entry.get("default"),
         "secret": name in SECRET_KEYS,
+        "special": entry.get("_special", ""),
     }
     if name == "card_theme" or name == "webui_theme":
         data["choices"] = list(theme_keys())
@@ -396,6 +269,8 @@ class NexusService:
     def __init__(self, deps: Deps, wiring: Wiring) -> None:
         self._deps = deps
         self._wiring = wiring
+        self.directory = GroupDirectory(deps)
+        self.groups = GroupAdmin(deps, wiring)
         self._started = time.time()
 
     # -- 便捷访问 ---------------------------------------------------------
@@ -446,7 +321,13 @@ class NexusService:
         """一次性把「不会变的东西」全给前端，省掉一堆小请求。"""
 
         prefix = self._prefix()
+        providers = []
+        try:
+            providers = [p.meta().id for p in self._deps.context.get_all_providers()]
+        except (AttributeError, TypeError):
+            pass
         return {
+            "providers": providers,
             "name": PLUGIN_NAME,
             "brand": PLUGIN_BRAND,
             "display_name": PLUGIN_DISPLAY_NAME,
@@ -563,8 +444,14 @@ class NexusService:
 
         op = str(payload.get("op") or "").strip().lower()
         watch_id = _as_int(payload.get("id"), label="追番记录 ID")
+        umo = str(payload.get("umo") or "")
+        if not umo:
+            raise NexusWebError("请选择群聊")
+        prior = await self._deps.store.atomic(lambda c: checked_row(c, umo, "watch", watch_id))
         if op == "delete":
-            ok = await self._deps.store.delete_watch(watch_id)
+            ok = await self._deps.store.execute(
+                "DELETE FROM watchlist WHERE id=? AND umo=?", (watch_id, umo)
+            )
             if not ok:
                 raise NexusWebError("这条追番记录已经不在了", status_code=404)
             self._deps.activity.info("webui", "删除追番记录 #" + str(watch_id))
@@ -574,6 +461,12 @@ class NexusService:
             fields: dict[str, Any] = {
                 "progress": max(0, _as_int(payload.get("value"), label="集数"))
             }
+            if prior["total"] and fields["progress"] > prior["total"]:
+                raise NexusWebError("集数超过当前总数，原进度已保留，请先核对条目")
+            if prior["total"] and fields["progress"] == prior["total"]:
+                fields["status"] = "finished"
+            elif prior["status"] in {"finished", "dropped"}:
+                fields["status"] = "watching"
         elif op == "status":
             value = str(payload.get("value") or "").strip().lower()
             if value not in WATCH_STATUSES:
@@ -592,11 +485,13 @@ class NexusService:
         else:
             raise NexusWebError("不支持的操作：" + (op or "(空)"))
 
-        ok = await self._deps.store.update_watch(watch_id, **fields)
-        if not ok:
-            raise NexusWebError("这条追番记录已经不在了", status_code=404)
+        audit = await self._deps.store.atomic(
+            lambda c: change(
+                c, umo, "watch", watch_id, fields, expected={"updated_at": prior["updated_at"]}
+            )
+        )
         self._deps.activity.info("webui", "更新追番记录 #" + str(watch_id) + " " + op)
-        return {"ok": True, "op": op, "id": watch_id, "fields": fields}
+        return {"ok": True, "op": op, "id": watch_id, "fields": fields, "undo": audit}
 
     # -- 订阅 -------------------------------------------------------------
     async def subscriptions(self, umo: str = "") -> dict[str, Any]:
@@ -625,8 +520,15 @@ class NexusService:
             raise NexusWebError("请先选择一个会话")
 
         if op == "add":
-            reply = await subs.add(umo, value)
-        elif op == "remove":
+            sid = _as_int(payload.get("subject_id") or 0, label="条目编号")
+            reply = await subs.add(umo, value, subject_id=sid, offer=False)
+            return {
+                "ok": bool(reply.subscription_name),
+                "name": reply.subscription_name,
+                "op": op,
+                "message": reply.text,
+            }
+        if op == "remove":
             reply = await subs.remove(umo, value)
         elif op == "clear":
             reply = await subs.clear(umo)
@@ -636,12 +538,44 @@ class NexusService:
             reply = await subs.set_enabled(umo, True)
         elif op == "disable_all":
             reply = await subs.set_enabled(umo, False)
+        elif op == "source":
+            mid = str(payload.get("mikan_id") or "")
+            group_id = str(payload.get("group_id") or "")
+            row_id = _as_int(payload.get("id"), label="订阅 ID")
+            before = await self._deps.store.atomic(lambda c: checked_row(c, umo, "sub", row_id))
+            if (
+                not mid.isdigit()
+                or feed_ids(before["url"])[0] != mid
+                or before["url"] != payload.get("original_url")
+            ):
+                raise NexusWebError("源已变更，请重新打开列表")
+            from ..sources.rss import mikan_bangumi_feed, mikan_group_feed
+
+            if group_id and group_id != "0":
+                options = await self._deps.hub.mikan.groups(mid)
+                if group_id not in {str(g.id) for g in options}:
+                    raise NexusWebError("该组不在当前发布列表中")
+                url = mikan_group_feed(self.conf.mikan_base, mid, group_id)
+            else:
+                url = mikan_bangumi_feed(self.conf.mikan_base, mid)
+            audit = await self._deps.store.atomic(
+                lambda c: change(
+                    c, umo, "sub", row_id, {"url": url}, expected={"url": before["url"]}
+                )
+            )
+            if audit and self.conf.rss_first_poll_silent:
+                changed = await self._deps.store.find_subscription(umo, before["name"])
+                if changed and changed.id == row_id and changed.url == url:
+                    await subs._silence_history(changed)
+            return {"ok": True, "message": "已切换订阅源", "undo": audit}
         elif op == "toggle":
             sub_id = _as_int(payload.get("id"), label="订阅 ID")
             enabled = bool(payload.get("enabled"))
             # 「set_subscription_state」 对不存在的 id 是静默 no-op，所以先确认一下，
             # 否则前端点了半天开关却毫无反应，还以为是自己网不好。
-            existing = await self._deps.store.list_subscriptions()
+            if not umo:
+                raise NexusWebError("请选择群聊")
+            existing = await self._deps.store.list_subscriptions(umo)
             if not any(sub.id == sub_id for sub in existing):
                 raise NexusWebError("这条订阅已经不在了", status_code=404)
             await self._deps.store.set_subscription_state(sub_id, enabled=enabled)
@@ -655,7 +589,7 @@ class NexusService:
         self._deps.activity.info("webui", "订阅操作 " + op + " → " + (umo or "全局"))
         return {"ok": True, "op": op, "message": reply.text}
 
-    async def sub_sources(self, name: str) -> dict[str, Any]:
+    async def sub_sources(self, name: str, mid: str = "") -> dict[str, Any]:
         """列出一部番在 Mikan 上的字幕组，供面板上「选源」用。
 
         为什么面板也要有这一步：只按番名订阅拿到的是 Mikan 的关键词搜索源，
@@ -665,7 +599,10 @@ class NexusService:
         name = str(name or "").strip()
         if not name:
             raise NexusWebError("请先填写番剧名称")
-        options = await self._wiring.subs.pick_options(name)
+        if mid and mid.isdecimal():
+            options = self._wiring.subs._build_options(mid, await self._deps.hub.mikan.groups(mid))
+        else:
+            options = await self._wiring.subs.pick_options(name)
         return {
             "name": name,
             "total": len(options),
@@ -736,7 +673,7 @@ class NexusService:
         }
 
     # -- 会话 -------------------------------------------------------------
-    async def sessions(self) -> dict[str, Any]:
+    async def sessions(self, refresh: bool = False) -> dict[str, Any]:
         """把出现过的会话汇总成一张表，前端用它做下拉选择。
 
         会话 ID（unified_msg_origin）不可能让用户手打，所以这里从追番记录、
@@ -755,6 +692,13 @@ class NexusService:
                 table[umo] = {"umo": umo, "watch": 0, "subscriptions": 0, "prefs": {}}
             return table[umo]
 
+        names = await self.directory.names(refresh=refresh)
+        for umo in names:
+            slot(umo)
+        for umo in self._wiring.notifier.resolve_targets(
+            (*self.conf.webhook_targets, *self.conf.push_targets, *self.conf.anirss_sync_targets)
+        ):
+            slot(umo)
         for item in watch:
             slot(item.umo)["watch"] += 1
         for sub in subs:
@@ -762,10 +706,14 @@ class NexusService:
         for row in prefs:
             umo = str(row.get("umo") or "")
             key = str(row.get("key") or "")
-            if not umo or key not in PREF_KEYS:
+            if not umo or key not in (*PREF_KEYS, *GROUP_DEFAULTS):
                 continue
             slot(umo)["prefs"][key] = str(row.get("value") or "")
 
+        for umo, row in table.items():
+            row["name"] = row["prefs"].get("group_alias") or names.get(umo, "")
+            row["label"] = display(umo, row["name"])
+            row["platform"] = umo.partition(":")[0]
         items = sorted(
             table.values(),
             key=lambda row: (-int(row["watch"]) - int(row["subscriptions"]), str(row["umo"])),
@@ -776,8 +724,7 @@ class NexusService:
     #
     # 「链」（chain）指一条独立的推送通路。目前有两条：
     #   push    —— 每日播报，收件人 = 「push_targets」 ∪ 自助订阅过播报的会话
-    #   webhook —— 下载器回调，收件人 = 「webhook_targets」（留空退回 「push_targets」）
-    #             ∪ 追番表里收录了这部番的会话
+    #   webhook —— 下载器回调，独立固定名单加上明确选择接收的群，按群规则复核。
     # 两条链共用一个界面，所以保存时必须带上链名，否则改 Webhook 目标会
     # 顺手把播报目标一起覆盖掉。
     CHAIN_KEYS: ClassVar[dict[str, str]] = {"push": "push_targets", "webhook": "webhook_targets"}
@@ -808,8 +755,7 @@ class NexusService:
     def _webhook_targets(self) -> dict[str, Any]:
         """Webhook 链的收件人现状。
 
-        「own」 为假表示这条链还没有自己的名单、正沿用播报目标 —— 界面要把这件事
-        说出来，否则用户以为自己填过了。
+        「own」表示存在固定名单。群独立选片由群管理页展示，不和日历混用。
         """
 
         conf = self.conf
@@ -837,12 +783,16 @@ class NexusService:
     # -- 手动触发 ---------------------------------------------------------
     async def push_now(self, targets: Sequence[Any] = (), weekday: int = 0) -> dict[str, Any]:
         picked = tuple(str(item).strip() for item in targets or () if str(item).strip())
+        if len(picked) != 1:
+            raise NexusWebError("请选择一个播报群")
         sent = await self._wiring.scheduler.run_daily(
             targets=picked, weekday=max(0, min(7, int(weekday or 0)))
         )
         return {"ok": True, "sent": sent}
 
     async def poll_now(self, umo: str = "") -> dict[str, Any]:
+        if not str(umo or "").strip():
+            raise NexusWebError("请选择一个要检查订阅的群")
         pushed = await self._wiring.scheduler.run_rss(umo=str(umo or "").strip(), force=True)
         return {"ok": True, "pushed": pushed}
 
@@ -867,11 +817,13 @@ class NexusService:
 
         return await self._wiring.webhook.handle(raw, token=token, headers=headers)
 
-    async def webhook_selftest(self) -> dict[str, Any]:
-        return await self._wiring.webhook.selftest()
+    async def webhook_selftest(self, umo: str) -> dict[str, Any]:
+        if not umo:
+            raise NexusWebError("请选择测试群聊")
+        return await self._wiring.webhook.selftest(umo)
 
     # -- ani-rss 同步 ------------------------------------------------------
-    async def anirss_view(self) -> dict[str, Any]:
+    async def anirss_view(self, umo: str = "") -> dict[str, Any]:
         """ani-rss 面板的数据：连接状态 + 对方的订阅列表 + 本地已认领记录。"""
 
         service = self._wiring.anirss
@@ -884,12 +836,12 @@ class NexusService:
                 "links": [],
                 "writable": self._wiring.config_writer is not None,
             }
-        payload = dict(await service.status())
+        payload = dict(await service.status(umo))
         # 面板上的开关直接写配置，所以要先告诉前端「这套运行环境到底能不能写」，
         # 否则点下去只会收到一句 503。
         payload["writable"] = self._wiring.config_writer is not None
         try:
-            payload["links"] = await self._deps.store.list_anirss_links()
+            payload["links"] = await self._deps.store.list_anirss_links(umo) if umo else []
         except Exception as error:  # noqa: BLE001 - 认领记录读不到不该让整个面板白屏
             payload["links"] = []
             payload["error"] = payload.get("error") or f"读取同步记录失败：{error}"
@@ -957,7 +909,7 @@ class NexusService:
                     "name": item.name,
                     "name_cn": item.name_cn,
                     "display_name": item.display_name,
-                    "type_label": item.type_label,
+                    "type_label": item.platform or item.type_label,
                     "score": item.score,
                     "score_label": item.score_label,
                     "doing": item.doing,
@@ -980,20 +932,46 @@ class NexusService:
             raise NexusWebError("请先选择一个会话")
         reply, match = await self._wiring.watchlist.add(session, str(query or "").strip())
         suggestions = (
-            [{"label": label, "url": url} for label, url in self._wiring.subs.suggest(match)]
+            [
+                {
+                    "label": label,
+                    "url": url,
+                    "subject_id": match.subject.id if match.subject else 0,
+                    "title": match.title,
+                }
+                for label, url in self._wiring.subs.suggest(match)
+            ]
             if match is not None
             else []
         )
+        if match and match.subject:
+            entry = await self._deps.store.find_watch(session, str(match.subject.id))
+            if entry:
+                await self._wiring.scheduler.tracking.prime(entry)
         return {"ok": True, "message": reply.text, "suggestions": suggestions}
 
     # -- 导入导出 ---------------------------------------------------------
     async def export(self, umo: str = "") -> dict[str, Any]:
         return await self._deps.store.export_all(str(umo or "").strip())
 
-    async def import_payload(self, payload: Mapping[str, Any], umo: str = "") -> dict[str, Any]:
+    async def import_payload(
+        self,
+        payload: Mapping[str, Any],
+        umo: str = "",
+        *,
+        preview: bool = False,
+        strategy: str = "skip",
+    ) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise NexusWebError("导入内容必须是一个对象")
-        counts = await self._deps.store.import_all(dict(payload), umo=str(umo or "").strip())
+        if not umo:
+            raise NexusWebError("请先选择导入目标群")
+        changes = []
+        counts = await self._deps.store.import_all(
+            dict(payload), umo=umo, preview=preview, strategy=strategy, changes=changes
+        )
+        if preview:
+            return {"ok": True, "counts": counts, "changes": changes}
         self._deps.activity.info("webui", "导入数据 " + json.dumps(counts, ensure_ascii=False))
         return {"ok": True, "counts": counts}
 
@@ -1072,7 +1050,7 @@ class NexusService:
             raise NexusWebError("未知的预览种类：" + wanted)
         conf = self.conf
         resolved = resolve_theme(theme or conf.card_theme)
-        request = _preview_request(wanted, resolved, self._prefix())
+        request = _preview_request(wanted, resolved, self._prefix(), width=conf.card_width)
 
         if renderer:
             picked = str(renderer).strip().lower()
@@ -1081,6 +1059,8 @@ class NexusService:
             conf = replace(conf, card_renderer=picked)
 
         card = await self._deps.engine.render(request, conf)
+        if getattr(card, "backend", "") == "text" and card.text:
+            return card.text.encode("utf-8"), "text/plain; charset=utf-8"
         data = await self._card_bytes(card)
         if not data:
             raise NexusWebError("渲染失败了，看看 AstrBot 日志里的浏览器报错", status_code=503)
@@ -1120,7 +1100,10 @@ class NexusService:
             "kind": kind or "help",
             "mime": mime,
             "bytes": len(data),
-            "data_uri": "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii"),
+            "text": data.decode("utf-8") if mime.startswith("text/") else "",
+            "data_uri": ""
+            if mime.startswith("text/")
+            else "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii"),
         }
 
 
@@ -1162,6 +1145,8 @@ def _sub_payload(sub: Subscription) -> dict[str, Any]:
         "umo": sub.umo,
         "name": sub.name,
         "url": sub.url,
+        "mikan_id": feed_ids(sub.url)[0],
+        "group_id": feed_ids(sub.url)[1],
         "enabled": sub.enabled,
         "subject_id": sub.subject_id,
         "keywords": list(sub.keywords),
@@ -1250,40 +1235,94 @@ _PREVIEW_WATCH = (
 )
 
 
-def _preview_request(kind: str, theme: Any, prefix: str) -> Any:
-    """按种类造预览卡片的 「CardRequest」。"""
-
+def _preview_request(kind: str, theme: Any, prefix: str, *, width: int = CARD_WIDTH) -> Any:
+    """只使用固定示例数据，按群聊所用的模板和宽度生成预览。"""
     if kind == "help":
-        html = build_help_card(theme, prefix=prefix, version=PLUGIN_VERSION)
+        html = build_help_card(theme, prefix=prefix, version=PLUGIN_VERSION, footnote=REPO_URL)
         return make_card(
             html,
-            plain=PLUGIN_DISPLAY_NAME + " 指令总览",
-            title=PLUGIN_DISPLAY_NAME,
+            plain="\n".join(f"{prefix}{cmd.usage} · {cmd.summary}" for cmd in all_commands()),
+            title=PLUGIN_DISPLAY_NAME + " 指令速查",
+            eyebrow=PLUGIN_BRAND,
             theme=theme.key,
+            width=HELP_CARD_WIDTH,
         )
     if kind == "search":
-        html = build_search_card(theme, "阿涅摩伊", _PREVIEW_SUBJECTS, version=PLUGIN_VERSION)
-        return make_card(html, plain="搜索结果预览", title="搜索结果", theme=theme.key)
+        html = build_search_card(theme, "阿涅摩伊", _PREVIEW_SUBJECTS, width=width)
+        lines = [
+            f"{s.display_name} · {s.score:g} 分 · {s.total_episodes} 集" for s in _PREVIEW_SUBJECTS
+        ]
+        return make_card(
+            html, plain="\n".join(lines), title="搜索结果", theme=theme.key, width=width
+        )
     if kind == "watchlist":
         html = build_watchlist_card(
             theme,
             _PREVIEW_WATCH,
             owner="示例会话",
             airing={302286: "今晚 23:30 第 8 集"},
-            version=PLUGIN_VERSION,
+            width=width,
         )
-        return make_card(html, plain="追番清单预览", title="追番清单", theme=theme.key)
+        lines = [f"{w.title} · {w.status_label} · {w.progress_label}" for w in _PREVIEW_WATCH]
+        return make_card(
+            html, plain="\n".join(lines), title="追番清单", theme=theme.key, width=width
+        )
+    if kind == "picker":
+        title = "苍之阿涅摩伊"
+        subtitle = "已订阅全部源 · 3 个字幕组 / 压制组"
+        options = (
+            ("1", "风音字幕组", "简体中文 · 内嵌字幕", "1080p"),
+            ("2", "云端压制", "简日双语 · HEVC", "1080p"),
+            ("3", "夜航制作", "繁体中文", "720p"),
+        )
+        hint = "3 分钟内回复序号固定一个组，不回复则保留全部源。"
+        html = build_picker_card(
+            theme, title=title, subtitle=subtitle, options=options, hint=hint, width=width
+        )
+        plain = "\n".join([title, subtitle, *(" · ".join(row) for row in options), hint])
+        return make_card(
+            html, plain=plain, title=title, eyebrow="PICK A SOURCE", theme=theme.key, width=width
+        )
+    chips = ()
+    persona = ""
+    if kind == "today":
+        eyebrow, title = "TODAY", "本群今日追番表"
+        subtitle = "08 月 23 日 · 2 集 · 北京时间"
+        lines = ("18:30 · 星屑编年史 · 第 7 集", "23:30 · 苍之阿涅摩伊 · 第 8 集")
+    elif kind == "weekly":
+        eyebrow, title = "WEEKLY", "个人追番周报"
+        subtitle = "08.17 — 08.23 · 2 部 · 净增 3 集"
+        lines = (
+            "苍之阿涅摩伊 · 6 → 7 集 · Bangumi",
+            "星屑编年史 · 10 → 12 集 · Bangumi",
+            "下次从这里继续 · 苍之阿涅摩伊 第 8 集",
+        )
+    else:
+        eyebrow, title = "资源更新", "苍之阿涅摩伊 第 8 集"
+        subtitle = "每周日 23:30 放送"
+        lines = ("字幕组：风音字幕组", "分辨率：1080P 简日双语", "大小：742.1 MB")
+        persona = "第八集来了哦，这次的滑翔镜头一定要看完再睡。"
+        chips = ("Mikan", "1080P", "简日")
     html = build_notice_card(
         theme,
-        eyebrow="新集更新",
-        title="苍之阿涅摩伊 第 8 集",
-        lines=("字幕组：示例字幕组", "分辨率：1080P 简日双语", "大小：742.1 MB"),
-        subtitle="每周日 23:30 放送",
-        persona_text="第八集来了哦，这次的滑翔镜头一定要看完再睡。",
-        chips=("Mikan", "1080P", "简日"),
-        version=PLUGIN_VERSION,
+        eyebrow=eyebrow,
+        title=title,
+        lines=lines,
+        subtitle=subtitle,
+        persona_text=persona,
+        chips=chips,
+        width=width,
     )
-    return make_card(html, plain="更新通知预览", title="更新通知", theme=theme.key)
+    return make_card(
+        html,
+        plain="\n".join([title, subtitle, *lines]),
+        title=title,
+        subtitle=subtitle,
+        eyebrow=eyebrow,
+        theme=theme.key,
+        width=width,
+        chips=chips,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1441,6 +1480,8 @@ class NexusWebApi:
             (prefix + "/subs/sources", self.get_sub_sources, ["GET"], label + "列出可选字幕组"),
             (prefix + "/excludes", self.get_excludes, ["GET"], label + "读取排除项设置"),
             (prefix + "/excludes", self.post_excludes, ["POST"], label + "保存本会话排除项"),
+            (prefix + "/group", self.get_group, ["GET"], label + "群作品与通知"),
+            (prefix + "/group", self.post_group, ["POST"], label + "管理群设置与条目关联"),
             (prefix + "/sessions", self.get_sessions, ["GET"], label + "已知会话"),
             (prefix + "/targets", self.get_targets, ["GET"], label + "播报目标"),
             (prefix + "/targets", self.post_targets, ["POST"], label + "保存播报目标"),
@@ -1489,7 +1530,9 @@ class NexusWebApi:
             return await action()
         except NexusWebError as error:
             return _error(error.message, status_code=error.status_code)
-        except (ValueError, KeyError, TypeError) as error:
+        except ValueError as error:
+            return _error(str(error)[:200])
+        except (KeyError, TypeError) as error:
             self._log("[" + PLUGIN_NAME + "] web api 拒绝了一个请求：" + repr(error))
             return _error("请求参数不对，检查一下再试试")
         except OSError as error:
@@ -1587,7 +1630,11 @@ class NexusWebApi:
 
     async def get_sub_sources(self) -> Any:
         async def run() -> Any:
-            return _json(await self._service.sub_sources(str(_query("name", "") or "")))
+            return _json(
+                await self._service.sub_sources(
+                    str(_query("name", "") or ""), str(_query("mid", "") or "")
+                )
+            )
 
         return await self._guard(run)
 
@@ -1604,7 +1651,20 @@ class NexusWebApi:
         return await self._guard(run)
 
     async def get_sessions(self) -> Any:
-        return await self._guard(lambda: self._wrap(self._service.sessions()))
+        return await self._guard(
+            lambda: self._wrap(self._service.sessions(refresh=_query("refresh") == "1"))
+        )
+
+    async def get_group(self) -> Any:
+        return await self._guard(
+            lambda: self._wrap(self._service.groups.view(str(_query("umo") or "")))
+        )
+
+    async def post_group(self) -> Any:
+        async def run() -> Any:
+            return _json(await self._service.groups.action(await _json_body()))
+
+        return await self._guard(run)
 
     async def get_targets(self) -> Any:
         return await self._guard(lambda: self._wrap(self._service.targets()))
@@ -1640,14 +1700,21 @@ class NexusWebApi:
         return await self._guard(lambda: self._wrap(self._service.refresh_anime1()))
 
     async def get_anirss(self) -> Any:
-        return await self._guard(lambda: self._wrap(self._service.anirss_view()))
+        return await self._guard(
+            lambda: self._wrap(self._service.anirss_view(str(_query("umo", "") or "").strip()))
+        )
 
     async def post_anirss_sync(self) -> Any:
         async def run() -> Any:
             body = await _json_body()
             targets = body.get("targets") or ()
-            if isinstance(targets, (str, bytes)):
-                raise NexusWebError("同步目标必须是一个列表")
+            if (
+                not isinstance(targets, list)
+                or len(targets) != 1
+                or not isinstance(targets[0], str)
+                or not targets[0].strip()
+            ):
+                raise NexusWebError("请选择一个同步目标群")
             force = body.get("force")
             return _json(
                 await self._service.anirss_sync(targets, True if force is None else bool(force))
@@ -1662,8 +1729,13 @@ class NexusWebApi:
         async def run() -> Any:
             body = await _json_body()
             targets = body.get("targets") or ()
-            if isinstance(targets, (str, bytes)):
-                raise NexusWebError("同步目标必须是一个列表")
+            if (
+                not isinstance(targets, list)
+                or len(targets) != 1
+                or not isinstance(targets[0], str)
+                or not targets[0].strip()
+            ):
+                raise NexusWebError("请选择一个同步目标群")
             # 「payload」 允许直接是 JSON 文本（前端文本框原样提交），也允许是解析好的对象。
             payload = body.get("payload")
             if payload is None:
@@ -1701,7 +1773,8 @@ class NexusWebApi:
             data, mime = await self._service.render_preview(
                 theme, kind, str(_query("renderer", "") or "")
             )
-            name = PAGE_NAME + "_" + (kind or "help") + "_" + (theme or "theme") + ".png"
+            suffix = ".txt" if mime.startswith("text/") else ".png"
+            name = PAGE_NAME + "_" + (kind or "help") + "_" + (theme or "theme") + suffix
             return _binary(data, content_type=mime, filename=name, inline=True)
 
         return await self._guard(run)
@@ -1732,12 +1805,26 @@ class NexusWebApi:
             payload = body.get("payload", body)
             if not isinstance(payload, Mapping):
                 raise NexusWebError("导入内容必须是一个对象")
-            return _json(await self._service.import_payload(payload, str(body.get("umo") or "")))
+            return _json(
+                await self._service.import_payload(
+                    payload,
+                    str(body.get("umo") or ""),
+                    preview=bool(body.get("preview")),
+                    strategy=str(body.get("strategy") or "skip"),
+                )
+            )
 
         return await self._guard(run)
 
     async def post_webhook_test(self) -> Any:
-        return await self._guard(lambda: self._wrap(self._service.webhook_selftest()))
+        async def run() -> Any:
+            return _json(
+                await self._service.webhook_selftest(
+                    str((await _json_body()).get("umo") or "").strip()
+                )
+            )
+
+        return await self._guard(run)
 
     # -- Webhook 接收（Dashboard 同源通道） --------------------------------
     def webhook_route(self, path: str) -> tuple[str, Callable[[], Awaitable[Any]], list[str], str]:

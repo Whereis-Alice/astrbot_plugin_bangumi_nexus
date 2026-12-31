@@ -68,7 +68,7 @@ SEARCH = Category(
         Command(
             "bgm",
             "bgm <关键词|条目ID|help> [数量]",
-            "在 Bangumi 搜索条目；传纯数字按条目 ID 直接开卡。",
+            "在 Bangumi 搜索，输入条目 ID 可直接查看详情。",
             origin="astrbot_plugin_bangumi",
         ),
         Command(
@@ -156,13 +156,13 @@ CALENDAR = Category(
 WATCH = Category(
     key="watch",
     title="追番",
-    blurb="自己的番自己记，进度和放送提醒都在",
+    blurb="管理本群的追番、放送提醒与日程",
     icon="\U0001f4d6",
     commands=(
         Command(
             "追番",
             "追番 <名称|条目ID>",
-            "加入追番表，并顺手推荐可一键订阅的 Mikan 资源源。",
+            "加入群追番，只提醒正片放送更新。",
             origin="astrbot_plugin_bangumi",
         ),
         Command(
@@ -173,14 +173,75 @@ WATCH = Category(
         ),
         Command(
             "追番列表",
-            "追番列表",
+            "追番列表 [状态] [页码]",
             "追番进度卡：进度条、放送倒计时、评分一览。",
-            aliases=("我的追番",),
+            aliases=("本群追番",),
+        ),
+        Command("群进度", "群进度 <名称> <集数>", "修改群清单记录，不计入个人周报。"),
+        Command(
+            "今日追番表",
+            "今日追番表 [开 HH:MM|关|状态]",
+            "查看或设置当前群当天有正片放送的追番，默认关闭自动发送。",
+            aliases=("本群今天",),
+        ),
+        Command("提醒记录", "提醒记录 [番名]", "查看本会话最近的放送、资源与投递状态。"),
+    ),
+)
+
+PERSONAL = Category(
+    key="personal",
+    title="个人追番",
+    blurb="在群里关联 Bangumi、记进度、看周报",
+    icon="📖",
+    commands=(
+        Command(
+            "绑定Bangumi",
+            "绑定Bangumi <用户名或主页链接>",
+            "关联公开动画收藏，首次导入不计入周报。",
+            aliases=(
+                "绑定bangumi",
+                "绑定BGM",
+            ),
+        ),
+        Command(
+            "同步Bangumi",
+            "同步Bangumi",
+            "更新本人的公开收藏与已看集数。",
+            aliases=(
+                "同步bangumi",
+                "同步BGM",
+            ),
+        ),
+        Command(
+            "解绑Bangumi",
+            "解绑Bangumi 确认",
+            "清理本人的同步数据和周报订阅。",
+            aliases=(
+                "解绑bangumi",
+                "解绑BGM",
+            ),
+        ),
+        Command("个人追番", "个人追番 <番名或 ID>", "加入本人本地清单，不改变群追番。"),
+        Command(
+            "我的追番",
+            "我的追番 [在看|想看|看过|全部] [页码]",
+            "查看本人的 Bangumi 和本地记录。",
+            aliases=("个人追番列表",),
         ),
         Command(
             "看到",
-            "看到 <名称> <集数>",
-            "更新观看进度；集数写 +1 表示往前推一集。",
+            "看到 <名称或 ID> <集数|+1|撤销>",
+            "修改本人的本地进度，已关联的条目遵循 Bangumi。",
+        ),
+        Command("待看", "待看", "根据当前群的逐集记录查看下一集和缺口。", aliases=("我的待看",)),
+        Command(
+            "个人追番周报",
+            "个人追番周报 [上周|开|关|状态]",
+            "查看个人周报。开启后在当前群公开上周观看变化。",
+            aliases=(
+                "追番周报",
+                "我的周报",
+            ),
         ),
     ),
 )
@@ -188,13 +249,13 @@ WATCH = Category(
 SUBSCRIBE = Category(
     key="subscribe",
     title="订阅推送",
-    blurb="RSS 进来，卡片出去，人格负责说话",
+    blurb="按源接收资源更新，选组、过滤和管理订阅",
     icon="\U0001f4e1",
     commands=(
         Command(
             "sub",
-            "sub <名称> [RSS地址|mikan:番剧ID|rsshub:路径|dmhy:关键词]",
-            "订阅一个源。只写番名会先列出 Mikan 上的字幕组，回复序号即订阅一个组。",
+            "sub <名称或条目ID> [RSS地址|mikan:番组ID|rsshub:路径|dmhy:关键词]",
+            "立即订阅全部发布，3 分钟内回复序号可固定字幕组或压制组。",
             origin="astrbot_plugin_rsshub",
         ),
         Command("unsub", "unsub <名称>", "退订一个源。", origin="astrbot_plugin_rsshub"),
@@ -220,7 +281,7 @@ SUBSCRIBE = Category(
         Command(
             "sub_stop",
             "sub_stop",
-            "暂停当前会话的全部推送（订阅保留）。",
+            "暂停当前群所有 RSS，保留订阅和追番。",
             aliases=("rss_stop", "停止RSS", "停止推送"),
             origin="astrbot_plugin_rsshub",
         ),
@@ -259,7 +320,7 @@ SUBSCRIBE = Category(
         Command(
             "sub_export",
             "sub_export",
-            "导出订阅与追番表为 JSON 文本，可直接贴给别的群。",
+            "导出当前群清单与订阅，分享前请检查地址和群信息。",
             origin="astrbot_plugin_rsshub",
         ),
         Command(
@@ -277,13 +338,13 @@ SUBSCRIBE = Category(
         Command(
             "sub_session",
             "sub_session get|set [会话ID]",
-            "把本会话的推送改投到另一个会话（例如群里订阅、私聊收）。",
+            "只改 RSS 的接收会话，资源记录仍在原群。",
             origin="astrbot_plugin_rsshub",
         ),
         Command(
             "日历订阅",
             "日历订阅 开|关",
-            "让每日新番播报也发到当前会话，无需管理员改配置。",
+            "管理员开关本群的全站新番日历。",
         ),
         Command(
             "rsshelp",
@@ -331,7 +392,7 @@ MAINTAIN = Category(
         Command(
             "番剧中枢",
             "番剧中枢 [主题名]",
-            "帮助总览卡；带主题名可临时换配色预览。",
+            "查看帮助卡，可带主题名预览版式。",
             aliases=("番剧帮助",),
         ),
         Command(
@@ -368,7 +429,7 @@ MAINTAIN = Category(
     ),
 )
 
-CATEGORIES: tuple[Category, ...] = (SEARCH, CALENDAR, WATCH, SUBSCRIBE, FUN, MAINTAIN)
+CATEGORIES: tuple[Category, ...] = (SEARCH, CALENDAR, WATCH, PERSONAL, SUBSCRIBE, FUN, MAINTAIN)
 CATEGORY_BY_KEY = {category.key: category for category in CATEGORIES}
 
 

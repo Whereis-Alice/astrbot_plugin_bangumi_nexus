@@ -16,12 +16,14 @@ from astrbot.api import logger
 from astrbot.api.message_components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 
+from .. import journal
 from ..episode_numbers import episode_claims_match, episode_number
 from ..links import link_caption, link_label
 from ..models import FeedItem, NoticeDetails, Notification
 from ..platforms import Instances, describe, live_platforms, pick_platform_id, remap_umo
 from ..render import build_feed_card, build_notice_card
 from .base import Deps, Reply, cover_uri, llm_available, llm_text, make_card, style_for
+from .delivery import ReceiptUnknown, drain
 from .notice_details import can_enrich, load_notice_details, subject_id_of
 
 DEDUP_CAPACITY = 500
@@ -30,6 +32,11 @@ DEDUP_CAPACITY = 500
 #: 命中率远高于立刻重试，也远好过直接放弃让卡片开天窗。
 PERSONA_RETRY_DELAY = 1.5
 KIND_EYEBROW = {
+    "airing": "ON AIR",
+    "watch_today": "TODAY",
+    "personal_week": "WEEKLY",
+    "sequel": "NEXT SEASON",
+    "digest": "DIGEST",
     "new_episode": "NEW EPISODE",
     "download_start": "DOWNLOADING",
     "download_complete": "DOWNLOADED",
@@ -70,6 +77,10 @@ class Notifier:
         targets: Sequence[str],
         *,
         persona: bool | None = None,
+        channel: str = "event",
+        silent: str = "",
+        record: bool = False,
+        overrides: Mapping[str, Notification] | None = None,
     ) -> int:
         """向多个会话推送同一条通知，返回成功条数。
 
@@ -77,6 +88,25 @@ class Notifier:
         """
         sessions = tuple(dict.fromkeys(target for target in targets if target))
         if not sessions:
+            return 0
+        if notification.kind == "rss_error" and not self._deps.conf.rss_error_notify:
+            return 0
+        store = getattr(self._deps, "store", None)
+        if hasattr(store, "atomic"):
+            ids = await journal.enqueue_targets(
+                store,
+                notification,
+                sessions,
+                window=self._deps.conf.dedup_window_seconds,
+                channel=channel,
+                silent=silent,
+                record=record,
+                overrides=overrides,
+            )
+            if not ids:
+                self._skipped += 1
+            return await drain(self._deps, self, ids=ids, force=True, persona=persona)
+        if silent:
             return 0
         if self._duplicate(notification):
             self._skipped += 1
@@ -90,7 +120,11 @@ class Notifier:
         async def one(session: str) -> bool:
             async with gate:
                 return await self.send(
-                    notification, session, persona=persona, caption=caption, details=details
+                    (overrides or {}).get(session, notification),
+                    session,
+                    persona=persona,
+                    caption=caption,
+                    details=details,
                 )
 
         results = await asyncio.gather(*(one(session) for session in sessions))
@@ -106,6 +140,8 @@ class Notifier:
         details: NoticeDetails | None = None,
     ) -> bool:
         """向单个会话推送，失败按指数退避重试。"""
+        if notification.kind == "rss_error" and not self._deps.conf.rss_error_notify:
+            return False
         chain = await self.build_chain(
             notification, umo, persona=persona, caption=caption, details=details
         )
@@ -165,11 +201,15 @@ class Notifier:
         delay = max(0.5, conf.send_retry_delay_seconds)
         for attempt in range(1, attempts + 1):
             try:
-                ok = await deps.context.send_message(umo, chain)
+                ok = await asyncio.wait_for(deps.context.send_message(umo, chain), timeout=45)
                 if ok:
                     self._sent += 1
                     return True
                 raise RuntimeError("没有匹配的平台适配器")
+            except asyncio.TimeoutError as error:
+                self._failed += 1
+                deps.activity.warn("notify", "平台发送超时，需核对回执")
+                raise ReceiptUnknown from error
             except Exception as error:  # noqa: BLE001
                 if attempt >= attempts:
                     self._failed += 1
@@ -195,7 +235,11 @@ class Notifier:
         use_persona = conf.persona_reply_enabled if persona is None else persona
         spoken = await self._persona_line(notification, umo) if use_persona else ""
         if details is None:
-            details = await load_notice_details(deps, notification)
+            details = (
+                NoticeDetails()
+                if conf.compact_notices
+                else await load_notice_details(deps, notification)
+            )
         if caption is None:
             caption = await self._caption(notification)
 
@@ -222,7 +266,12 @@ class Notifier:
     async def _caption(self, notification: Notification) -> str:
         """主动通知也附带可点击链接；没有条目身份的宽 RSS 只给原资源页。"""
         deps = self._deps
-        if not deps.conf.show_watch_text:
+        if not deps.conf.show_watch_text or notification.kind in {
+            "rss_error",
+            "personal_week",
+            "watch_today",
+            "digest",
+        }:
             return ""
         links = []
         if notification.link:
@@ -302,12 +351,14 @@ class Notifier:
             )
         if "只列出前" in facts:
             prompt += "\n\n注意：素材只列出了一部分，只作举例，不要据此推断全天数量。"
-        attempts = 2 if llm_available(deps) else 1
+        single = isinstance(conf.persona_provider_id, str) or len(conf.persona_provider_id) <= 1
+        attempts = 2 if single and llm_available(deps) else 1
         for attempt in range(1, attempts + 1):
             text = await llm_text(
                 deps,
                 prompt,
                 provider_id=conf.persona_provider_id,
+                validator=validator,
                 system_prompt=persona_prompt,
                 umo=umo,
                 limit=max(40, conf.persona_max_chars),
@@ -320,7 +371,7 @@ class Notifier:
             if attempt < attempts:
                 await asyncio.sleep(PERSONA_RETRY_DELAY)
         if fallback:
-            deps.activity.warn("notify", "人格转述两次都没成，这条改用兜底文案")
+            deps.activity.warn("notify", "人格转述不可用，这条改用兜底文案")
         return fallback
 
     async def _persona_prompt(self, umo: str) -> str:

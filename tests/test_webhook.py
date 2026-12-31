@@ -1130,7 +1130,9 @@ class _Notifier:
     def resolve_targets(self, targets: Any) -> tuple[str, ...]:
         return tuple(str(item).strip() for item in targets if str(item).strip())
 
-    async def dispatch(self, notification: Any, targets: Any) -> int:
+    async def dispatch(self, notification: Any, targets: Any, **options: Any) -> int:
+        if options.get("silent"):
+            return 0
         picked = tuple(targets)
         if self._seen is not None:
             self._seen.append(notification)
@@ -1146,10 +1148,22 @@ class _Store:
         self.created: list[tuple[str, str]] = []
         self.updated: list[tuple[int, int]] = []
 
-    async def list_watch(self, umo: str = "") -> list[Any]:
-        return [SimpleNamespace(umo=row[0], title=row[1], status=row[2]) for row in self._rows]
+    async def all_prefs(self):
+        return [{"umo": row[0], "key": "webhook_mode", "value": "watching"} for row in self._rows]
 
-    async def upsert_watch(self, item: Any) -> Any:
+    async def get_pref(self, umo, key, default=""):
+        return (
+            "watching" if key == "webhook_mode" and umo in {r[0] for r in self._rows} else default
+        )
+
+    async def list_watch(self, umo: str = "", *, status="") -> list[Any]:
+        return [
+            SimpleNamespace(umo=row[0], title=row[1], status=row[2], subject_id=0)
+            for row in self._rows
+            if (not umo or umo == row[0]) and (not status or status == row[2])
+        ]
+
+    async def upsert_watch(self, item: Any, **kwargs) -> Any:
         self.created.append((item.umo, item.title))
         item.id = len(self.created)
         return item
@@ -1194,9 +1208,9 @@ class TestFixedTargets:
         service, _ = _routed(NexusConfig(webhook_targets=(GROUP_UMO,), push_targets=(FRIEND_UMO,)))
         assert service.fixed_targets() == (GROUP_UMO,)
 
-    def test_留空退回播报名单(self) -> None:
+    def test_留空不复用日历名单(self) -> None:
         service, _ = _routed(NexusConfig(push_targets=(FRIEND_UMO,)))
-        assert service.fixed_targets() == (FRIEND_UMO,)
+        assert service.fixed_targets() == ()
 
     def test_两个都空就是空(self) -> None:
         service, _ = _routed(NexusConfig())
@@ -1207,7 +1221,7 @@ class TestFixedTargets:
         assert own.stats()["targets"] == [GROUP_UMO]
         assert own.stats()["targets_own"] is True
         fallback, _ = _routed(NexusConfig(push_targets=(FRIEND_UMO,)))
-        assert fallback.stats()["targets"] == [FRIEND_UMO]
+        assert fallback.stats()["targets"] == []
         assert fallback.stats()["targets_own"] is False
 
     async def test_关掉追番联动只发固定名单(self) -> None:
@@ -1333,6 +1347,7 @@ class Test首推补追番接线:
         base: dict[str, Any] = {
             "webhook_enabled": True,
             "webhook_targets": (GROUP_UMO,),
+            "webhook_auto_watch": True,
             "enable_cross_match": False,
         }
         base.update(extra)
@@ -1371,17 +1386,17 @@ class Test首推补追番接线:
         assert result["created"] == 1
         assert store.updated == []
 
-    async def test_只回填不建清单也要成立(self) -> None:
+    async def test_单独记下载事件不推进追番进度(self) -> None:
         service, _, store, _ = _wired(self._conf(webhook_auto_watch=False), has=(GROUP_UMO,))
         await service.handle(_download())
         assert store.created == []
-        assert store.updated == [(9, 3)]
+        assert store.updated == []
 
     @pytest.mark.parametrize(
         ("episode", "aggregate", "expected"),
-        [("8", "10", [(9, 8)]), ("12.5", "12", []), ("27", "10", []), ("", "10", [])],
+        [("8", "10", []), ("12.5", "12", []), ("27", "10", []), ("", "10", [])],
     )
-    async def test_回填只写本次确认的整集(
+    async def test_所有集数都不写入已看(
         self, episode: str, aggregate: str, expected: list[tuple[int, int]]
     ) -> None:
         service, _, store, _ = _wired(self._conf(webhook_auto_watch=False), has=(GROUP_UMO,))
@@ -1406,7 +1421,7 @@ class Test首推补追番接线:
         await service.handle(_download())
         assert notifier.sent[0][1] == (GROUP_UMO, OTHER_UMO)
         assert store.created == [(GROUP_UMO, "药屋少女的呢喃")]
-        assert watchlist.asked == [GROUP_UMO, GROUP_UMO, OTHER_UMO]
+        assert watchlist.asked == [GROUP_UMO]
 
     async def test_非进度事件绝不动清单(self) -> None:
         """「开始下载」/「新集更新」 只是通知，谈不上「我要追」。"""

@@ -315,3 +315,135 @@
   --warn: #ffc46b;
   color-scheme: dark;
 }
+
+/* 书影 - 象牙纸、朱印与双栏番剧目录 */
+
+[data-nexus-theme="folio"] {
+  --canvas: linear-gradient(132deg,#dfd8c8,#e8e2d3 54%,#c2bcae);
+  --canvas-from: #dfd8c8;
+  --canvas-mid: #e8e2d3;
+  --canvas-to: #c2bcae;
+  --surface: #fffdf5;
+  --surface-alt: #f5f0e3;
+  --surface-css: linear-gradient(95deg,#faf6e9,#fffdf5 8%,#fffdf5);
+  --hero: #fffdf5;
+  --overlay: none;
+  --border: #cdc4ae;
+  --border-strong: #817761;
+  --text: #193c32;
+  --muted: #48574e;
+  --faint: #6a695b;
+  --accent: #a53b24;
+  --accent-alt: #25624f;
+  --accent-ink: #fff9ed;
+  --chip: #e9e6d5;
+  --chip-text: #2e4637;
+  --code: #e8eade;
+  --code-text: #174332;
+  --font-body: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Source Han Sans SC", "Hiragino Sans GB", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-heading: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", "Sarasa Mono SC", Consolas, "DejaVu Sans Mono", ui-monospace, monospace;
+  --radius: 3px;
+  --shadow: 0 12px 25px -11px #49372248;
+  --accent-shadow: none;
+  --heading-spacing: .035em;
+  --mode: light;
+  --glass-blur: 10px;
+  --rail: #f5f0e3;
+  --track: rgba(15, 23, 42, 0.10);
+  --hairline: rgba(15, 23, 42, 0.05);
+  --lift: rgba(255, 255, 255, 0.72);
+  --sunken: rgba(15, 23, 42, 0.045);
+  --danger: #d02c46;
+  --success: #12855f;
+  --warn: #a35c05;
+  color-scheme: light;
+}
+
+/* 银幕 - 宽银幕、电影票根与海报墙 */
+
+[data-nexus-theme="cinema"] {
+  --canvas: radial-gradient(ellipse at 50% 0%,#532d39 0%,#231822 48%,#110f18 100%);
+  --canvas-from: #20191c;
+  --canvas-mid: #30212a;
+  --canvas-to: #100e16;
+  --surface: #19161f;
+  --surface-alt: #2b242d;
+  --surface-css: linear-gradient(155deg,#211923,#16141d 75%);
+  --hero: radial-gradient(ellipse at 50% -20%,#814044,#381e2a 67%,#241a25);
+  --overlay: none;
+  --border: #58424b;
+  --border-strong: #bd8a65;
+  --text: #fff2d9;
+  --muted: #decaba;
+  --faint: #b69f98;
+  --accent: #ffcf83;
+  --accent-alt: #f07e84;
+  --accent-ink: #251924;
+  --chip: #402832;
+  --chip-text: #ffdbb2;
+  --code: #3c2b2b;
+  --code-text: #ffdc9c;
+  --font-body: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Source Han Sans SC", "Hiragino Sans GB", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-heading: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Source Han Sans SC", "Hiragino Sans GB", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", "Sarasa Mono SC", Consolas, "DejaVu Sans Mono", ui-monospace, monospace;
+  --radius: 12px;
+  --shadow: 0 16px 32px -12px #080711b0;
+  --accent-shadow: 0 4px 12px #100a1640;
+  --heading-spacing: -0.01em;
+  --mode: dark;
+  --glass-blur: 10px;
+  --rail: #20191c;
+  --track: rgba(255, 255, 255, 0.10);
+  --hairline: rgba(255, 255, 255, 0.06);
+  --lift: rgba(255, 255, 255, 0.05);
+  --sunken: rgba(0, 0, 0, 0.28);
+  --danger: #ff7a86;
+  --success: #54e3ae;
+  --warn: #ffc46b;
+  color-scheme: dark;
+}
+
+/* 站台 - 靛蓝站牌、橙色路标与放送时刻表 */
+
+[data-nexus-theme="transit"] {
+  --canvas: linear-gradient(150deg,#e7ecf4,#f4f6fa 50%,#ccd7e9);
+  --canvas-from: #e7ecf4;
+  --canvas-mid: #f4f6fa;
+  --canvas-to: #ccd7e9;
+  --surface: #ffffff;
+  --surface-alt: #f0f5fb;
+  --surface-css: #ffffff;
+  --hero: linear-gradient(106deg,#102d68,#1849a4);
+  --overlay: none;
+  --border: #c5d2e3;
+  --border-strong: #3b5b99;
+  --text: #142a4a;
+  --muted: #415675;
+  --faint: #536a8b;
+  --accent: #1849a4;
+  --accent-alt: #e06624;
+  --accent-ink: #ffffff;
+  --chip: #e5edff;
+  --chip-text: #173d84;
+  --code: #e5edf8;
+  --code-text: #153d80;
+  --font-body: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Source Han Sans SC", "Hiragino Sans GB", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-heading: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Source Han Sans SC", "Hiragino Sans GB", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", "Sarasa Mono SC", Consolas, "DejaVu Sans Mono", ui-monospace, monospace;
+  --radius: 10px;
+  --shadow: 0 9px 24px -14px #15305c45;
+  --accent-shadow: none;
+  --heading-spacing: .01em;
+  --mode: light;
+  --glass-blur: 10px;
+  --rail: #f0f5fb;
+  --track: rgba(15, 23, 42, 0.10);
+  --hairline: rgba(15, 23, 42, 0.05);
+  --lift: rgba(255, 255, 255, 0.72);
+  --sunken: rgba(15, 23, 42, 0.045);
+  --danger: #d02c46;
+  --success: #12855f;
+  --warn: #a35c05;
+  color-scheme: light;
+}

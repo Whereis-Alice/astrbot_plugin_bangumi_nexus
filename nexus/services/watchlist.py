@@ -1,17 +1,15 @@
 """追番表服务。
 
 对应上游 「/追番」 「/弃坑」 「/放送时间」 的会话侧数据，外加本插件新增的
-「/追番列表」 「/看到」。追番数据一律落本地 SQLite（「StarTools.get_data_dir()」 下），
+「/追番列表」 「/群进度」。追番数据一律落本地 SQLite（「StarTools.get_data_dir()」 下），
 不写 Bangumi 账号 —— 免得逼用户交 token 才能用最基本的功能。
 
-模块末尾两个函数是给后台链路（RSS 轮询、下载器 Webhook、ani-rss 同步）共用的：
-「ensure_watch」 负责「表里还没有就补一条」，「backfill_progress」 负责「有了就把进度
-往前推」。两件事分开写是因为开关也是分开的 —— 有人只想要自动记账，有人连清单都不想
-被动过。
+下载和 RSS 的进度由独立的逐集记录保存，不会推进群进度。
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Sequence
 
@@ -40,22 +38,21 @@ class WatchlistService:
     def __init__(self, deps: Deps, search: SearchService) -> None:
         self._deps = deps
         self._search = search
+        self._countdowns: dict[int, tuple[float, str]] = {}
 
     # ------------------------------------------------------------------
     # 写入
     # ------------------------------------------------------------------
     async def add(self, umo: str, query: str) -> tuple[Reply, MatchResult | None]:
-        """加入追番表。
-
-        返回值第二项是跨源匹配结果：main.py 拿它顺手推荐可一键订阅的
-        Mikan / RSSHub 源，省得用户自己去翻 RSS 地址。
-        """
+        """加入群关注。不会创建或更改 RSS、个人进度或下载接收范围。"""
         deps = self._deps
         query = query.strip()
         if not query:
             return Reply.plain("要追哪部？例：/追番 药屋少女的呢喃"), None
 
         existing = await deps.store.find_watch(umo, query)
+        if existing and query not in {existing.title, str(existing.subject_id)}:
+            existing = None
         if existing is not None and existing.status == STATUS_DROPPED:
             await deps.store.update_watch(
                 existing.id, status=STATUS_WATCHING, updated_at=time.time()
@@ -76,6 +73,15 @@ class WatchlistService:
         if subject is None:
             return Reply.plain(f"没找到「{query}」，换个名字或者给条目 ID。"), None
 
+        same = next((i for i in current if i.subject_id == subject.id and subject.id), None)
+        if same:
+            if same.status == STATUS_DROPPED:
+                await deps.store.update_watch(same.id, status=STATUS_WATCHING)
+            return Reply.plain(
+                f"「{same.title}」已在群追番表，保留原进度 {same.progress_label}。"
+            ), None
+        if subject.type != 2:
+            return Reply.plain("群追番只接受动画条目，请核对 Bangumi 编号。"), None
         match = await deps.matcher.enrich(subject)
         item = WatchItem(
             id=0,
@@ -89,7 +95,7 @@ class WatchlistService:
             cover=subject.image,
             weekday=subject.air_weekday,
         )
-        stored = await deps.store.upsert_watch(item)
+        stored = await deps.store.upsert_watch(item, create_only=True)
         deps.activity.info("watchlist", f"{umo} 追番 {item.title}")
         return await self._added_card(umo, stored, subject, match), match
 
@@ -126,7 +132,8 @@ class WatchlistService:
             lines.append(f"开播：{subject.air_date}")
         if item.total:
             lines.append(f"进度：0 / {item.total}")
-        lines.append("记进度：/看到 " + item.title + " +1")
+        lines.append("仅加入群追番，资源订阅与下载提醒独立设置。")
+        lines.append("个人进度：/看到 " + item.title + " +1")
         lines.append("不想追了：/弃坑 " + item.title)
 
         html = build_notice_card(
@@ -189,11 +196,13 @@ class WatchlistService:
         else:
             value = numeric(token)
             if not value and token != "0":
-                return Reply.plain("集数看不懂，写 /看到 名称 7 或 /看到 名称 +1。")
+                return Reply.plain("集数看不懂，写 /群进度 名称 7 或 /群进度 名称 +1。")
             target = value
         target = max(0, target)
-        if item.total:
-            target = min(target, item.total)
+        if item.total and target > item.total:
+            return Reply.plain(
+                f"超过当前资料的 {item.total} 集，原进度 {item.progress_label} 已保留，请先核对季度与集数。"
+            )
 
         fields: dict[str, object] = {"progress": target, "updated_at": time.time()}
         finished = bool(item.total) and target >= item.total
@@ -214,28 +223,41 @@ class WatchlistService:
         """追番进度卡：进度条、放送倒计时、评分一览。"""
         deps = self._deps
         conf = deps.conf
+        tokens = status.strip().split()
+        page = int(tokens.pop()) if tokens and tokens[-1].isdecimal() else 1
+        status = " ".join(tokens)
+        status = {v: k for k, v in WATCH_STATUS_CN.items()}.get(status, status)
         items = await deps.store.list_watch(umo, status=status)
         if not items:
             return Reply.plain("追番表还是空的，用 /追番 <名称> 加第一部。")
 
-        ordered = sorted(items, key=_sort_key)
+        pages = (len(items) + 9) // 10
+        page = min(max(1, page), pages)
+        ordered = sorted(items, key=_sort_key)[(page - 1) * 10 : page * 10]
+        title = f"群追番 · {page}/{pages} 页 · 共 {len(items)} 部"
         theme, _ = await style_for(deps, umo)
-        covers = await cover_map(deps, ((item.subject_id, item.cover) for item in ordered[:24]))
-        airing = await self._airing_labels(ordered[:24])
+        covers, airing = await asyncio.gather(
+            cover_map(deps, ((item.subject_id, item.cover) for item in ordered)),
+            self._airing_labels(ordered),
+        )
         html = build_watchlist_card(
             theme,
             ordered,
+            owner=title,
             width=conf.card_width,
             covers=covers,
             airing=airing,
         )
-        plain = _watchlist_plain(ordered, airing)
+        plain = title + "\n" + _watchlist_plain(ordered, airing).partition("\n")[2]
         return Reply(
             text=plain,
+            caption=f"下一页：/追番列表 {status} {page + 1}".replace("  ", " ")
+            if page < pages
+            else "",
             card=make_card(
                 html,
                 plain=plain,
-                title="我的追番",
+                title=title,
                 eyebrow="WATCHLIST",
                 subtitle=f"共 {len(ordered)} 部",
                 theme=theme,
@@ -253,16 +275,37 @@ class WatchlistService:
         if not deps.conf.enable_cross_match:
             return {}
         labels: dict[int, str] = {}
-        for item in items:
-            if item.status != STATUS_WATCHING:
-                continue
+        gate = asyncio.Semaphore(min(5, deps.conf.max_concurrency))
+
+        async def load(item: WatchItem) -> None:
+            sid = item.subject_id
+            if not sid or item.status != STATUS_WATCHING:
+                return
+            cached = self._countdowns.get(sid)
+            if cached and cached[0] > time.monotonic():
+                if cached[1]:
+                    labels[sid] = cached[1]
+                return
             try:
-                match = await deps.matcher.by_title(item.title)
-                label = deps.matcher.next_air_label(match)
-            except Exception:  # noqa: BLE001 - 单条失败不该毁掉整张卡
-                continue
+                async with gate:
+                    upcoming = await deps.hub.bangumi.next_episode(sid)
+            except Exception:  # noqa: BLE001 - 倒计时不能阻塞清单
+                return
+            label = (
+                f"{upcoming.airdate} · 第 {upcoming.number:g} 集"
+                if upcoming and upcoming.airdate
+                else ""
+            )
+            if len(self._countdowns) > 512:
+                self._countdowns.clear()
+            self._countdowns[sid] = (time.monotonic() + 900, label)
             if label:
-                labels[item.subject_id] = label
+                labels[sid] = label
+
+        try:
+            await asyncio.wait_for(asyncio.gather(*(load(i) for i in items)), timeout=4)
+        except asyncio.TimeoutError:
+            pass
         return labels
 
     async def find(self, umo: str, query: str) -> WatchItem | None:
@@ -308,11 +351,11 @@ async def backfill_progress(
     targets: Sequence[str],
     channel: str = "watch",
     total: int = 0,
+    subject_id: int = 0,
 ) -> int:
     """把追番进度推到指定集数，返回实际改动的条目数。
 
-    Webhook（下载完成）和 RSS（字幕组发布）两条链都要做这件事，所以抽到这里 ——
-    两处各写一遍的话，「只往前推」 这条规则迟早在一边被写漏。
+    此函数仅为显式迁移旧的群进度保留。自动采集路径不调用。
 
     三条不变量：
 
@@ -333,11 +376,19 @@ async def backfill_progress(
             continue
         try:
             hits = await watchlist.matching_titles(session, title)
+            if subject_id:
+                hits = [
+                    i for i in await deps.store.list_watch(session) if i.subject_id == subject_id
+                ]
         except Exception as error:  # noqa: BLE001 - 单个会话读失败不该拖垮整轮回填
             deps.activity.warn(channel, f"匹配追番表失败：{error}")
             continue
         for item in hits[:1]:
-            if item.progress >= episode:
+            if (
+                item.status != STATUS_WATCHING
+                or item.progress >= episode
+                or (item.total and total and item.total != total)
+            ):
                 continue
             ceiling = total or item.total
             capped = episode
@@ -405,6 +456,12 @@ async def ensure_watch(
     for session in dict.fromkeys(target for target in targets if target):
         try:
             hits = await watchlist.matching_titles(session, title)
+            if subject_id:
+                hits = [
+                    i
+                    for i in await deps.store.list_watch(session)
+                    if i.subject_id == subject_id or i.title == title
+                ]
         except Exception as error:  # noqa: BLE001 - 单个会话读失败不该拖垮整轮
             deps.activity.warn(channel, f"匹配追番表失败：{error}")
             continue
@@ -418,7 +475,11 @@ async def ensure_watch(
             session, title, subject, cover=cover, total=total, trusted=bool(subject_id)
         )
         try:
-            stored = await deps.store.upsert_watch(item)
+            if subject_id and not item.subject_id:
+                item.subject_id = subject_id
+            stored = await deps.store.upsert_watch(item, create_only=True)
+            if stored is not item:
+                continue
         except Exception as error:  # noqa: BLE001 - 超上限或写库失败只跳过这个会话
             deps.activity.warn(channel, f"自动加入追番表失败：{error}")
             continue

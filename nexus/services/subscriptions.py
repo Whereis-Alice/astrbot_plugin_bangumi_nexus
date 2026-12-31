@@ -7,8 +7,7 @@
    用户不必自己去 Mikan 翻页找 「bangumiId」；
 2. **新订阅静默入库** —— 建立订阅时先把当前全部条目标记为已读，
    否则第一次轮询会把整个 RSS 历史一次性推出来（上游的经典翻车点）；
-3. **失败只报一次** —— 源挂掉时只在「首次转为失败」时发一条告警，
-   恢复后再发一条恢复通知，不会每轮都刷屏。
+3. **故障默认静默** —— 后台记录拉取结果，按配置决定首次失败是否提醒。
 
 Copyright (C) 2026 Whereis-Alice and AstrBot Plugin Authors.
 Licensed under the GNU Affero General Public License v3.0 or later.
@@ -28,13 +27,19 @@ from ..constants import (
     EXCLUDE_PRESETS,
     MAX_SUBSCRIPTIONS_PER_SESSION,
     PICK_MAX_OPTIONS,
-    PICK_SESSION_SECONDS,
 )
-from ..dedup import dedupe_releases, episode_number, revision, series_key
 from ..links import append_caption, link_caption
 from ..models import FeedItem, MatchResult, MikanGroup, Notification, Subscription
 from ..render import build_feed_card, build_notice_card, build_picker_card, theme_keys
-from ..sources.rss import dmhy_feed, mikan_group_feed, normalize_feed_url, rsshub_feed
+from ..sources.mikan import feed_ids
+from ..sources.rss import (
+    dmhy_feed,
+    mikan_bangumi_feed,
+    mikan_group_feed,
+    normalize_feed_url,
+    rsshub_feed,
+)
+from . import feeds
 from .base import (
     PREF_DAILY,
     PREF_RENDERER,
@@ -53,6 +58,7 @@ from .base import (
     set_excludes,
     style_for,
 )
+from .feeds import peak_episode as _peak_episode
 from .picker import PICK_NOTE, PickOption
 
 FEED_PREFIXES = ("http://", "https://", "rsshub:", "mikan:", "dmhy:", "/")
@@ -91,74 +97,157 @@ class SubscriptionService:
     # ------------------------------------------------------------------
     # /sub
     # ------------------------------------------------------------------
-    async def add(self, umo: str, raw: str) -> Reply:
-        """新增或更新一条订阅。地址留空时先列出 Mikan 上的字幕组让用户挑一个。"""
-
+    async def add(
+        self, umo: str, raw: str, *, sender: str = "", subject_id: int = 0, offer: bool = True
+    ) -> Reply:
         name, target = split_target(raw)
         if not name:
             return Reply.plain(
-                "用法：/sub <名称> [RSS地址]\n"
-                "地址可以写完整 URL，也可以用简写：mikan:番剧ID、rsshub:路由、dmhy:关键词。\n"
-                "只写名称的话，我会列出这部番在 Mikan 上的字幕组，你回一个序号就行。"
+                "用法：/sub <番名或 Bangumi ID> [RSS 地址]。默认订阅全部发布，回复序号固定字幕组。"
             )
-        if target:
-            return await self._commit(umo, name=name, target=target)
-        return await self._offer(umo, name)
+        if not target:
+            return await self._offer(umo, name, sender=sender, offer=offer)
+        deps = self._deps
+        url = normalize_feed_url(
+            target, rsshub_base=deps.conf.rsshub_base, mikan_base=deps.conf.mikan_base
+        )
+        mid, gid = feed_ids(url)
+        if mid:
+            mapped = await self._mapped_id(mid)
+            if mapped and subject_id and mapped != subject_id:
+                return Reply.plain(
+                    f"蜜柑指向 Bangumi {mapped}，所选条目为 {subject_id}，请先核对，订阅未修改。"
+                )
+            subject_id = mapped or subject_id
+            if not gid:
+                return await self._subscribe_groups(
+                    umo, sender, name, name, mid, url, subject_id, "", offer=offer
+                )
+        return await self._commit(umo, name=name, target=target, subject_id=subject_id)
 
-    async def _offer(self, umo: str, name: str) -> Reply:
-        """只给了番名时的入口。
+    async def _mapped_id(self, mid: str) -> int:
+        try:
+            return await asyncio.wait_for(self._deps.hub.mikan.subject_id(mid), 10)
+        except Exception:  # noqa: BLE001 - 站点暂时不可用仍可订阅明确给出的来源
+            return 0
 
-        三级降级，从好到坏依次是：
-        1. Mikan 上有多个字幕组 → 列出来等用户回序号（**订一个组**，不刷屏）；
-        2. 只有一个组 → 没什么可选的，直接订这一个组；
-        3. 一个组都没抓到（新番还没人发布 / 页面改版 / 缺 bs4）
-           → 退回关键词搜索源，并在回复里说清代价。
-        """
+    async def _offer(self, umo: str, name: str, *, sender: str = "", offer: bool = True) -> Reply:
         deps = self._deps
         match = await deps.matcher.by_title(name)
-        notes = list(match.notes)
-        subject_id = match.subject.id if match.subject is not None else 0
-        cover = match.subject.image if match.subject is not None else ""
-        title = match.title if match.subject is not None else name
-
-        mikan_id, groups = "", ()
-        if deps.conf.rss_pick_source:
-            mikan_id, groups = await self._mikan_groups(name, match)
-
-        if len(groups) >= 2:
-            return await self._offer_card(
+        title = match.subject.display_name if match.subject else name
+        if name.isdecimal() and not match.subject:
+            return Reply.plain("找不到这个 Bangumi 条目，请核对编号。")
+        sid = match.subject.id if match.subject else 0
+        cover = match.subject.image if match.subject else ""
+        mid = match.mikan_id
+        if not mid:
+            for query in dict.fromkeys(
+                filter(None, (title, match.subject.name if match.subject else ""))
+            ):
+                try:
+                    mid = str(await asyncio.wait_for(deps.hub.mikan.search_id(query), 8) or "")
+                except Exception:  # noqa: BLE001
+                    mid = ""
+                if mid:
+                    break
+        if mid:
+            mapped = await self._mapped_id(mid)
+            if sid and mapped and mapped != sid:
+                return Reply.plain(
+                    f"「{title}」是 Bangumi {sid}，蜜柑番组 {mid} 指向 {mapped}。请核对季度后指定 RSS 地址，未创建订阅。"
+                )
+            return await self._subscribe_groups(
                 umo,
-                name=name,
-                title=title,
-                mikan_id=mikan_id,
-                groups=groups,
-                subject_id=subject_id,
-                cover=cover,
-            )
-        if len(groups) == 1:
-            only = groups[0]
-            notes.append(f"Mikan 上只有「{only.name}」在发布，已直接用它的单组源")
-            return await self._commit(
-                umo,
-                name=name,
-                target=mikan_group_feed(deps.conf.mikan_base, mikan_id, only.id),
-                subject_id=subject_id,
-                cover=cover,
-                notes=notes,
+                sender,
+                title,
+                title,
+                mid,
+                mikan_bangumi_feed(deps.conf.mikan_base, mid),
+                sid or mapped,
+                cover,
+                offer=offer,
             )
         if not match.mikan_rss:
             return Reply.plain(
-                f"没能自动找到「{name}」的 RSS 源。请手动给一个地址，例如：/sub {name} mikan:3141"
+                f"没能找到「{title}」的 RSS。可指定地址，例如 /sub {title} mikan:3141。"
             )
-        if deps.conf.rss_pick_source:
-            notes.append("没抓到字幕组列表，先用关键词搜索源顶着（同一集可能来自多个组）")
         return await self._commit(
             umo,
-            name=name,
+            name=title,
             target=match.mikan_rss,
-            subject_id=subject_id,
+            subject_id=sid,
             cover=cover,
-            notes=notes,
+            notes=("没有找到单番组，已使用关键词源，可能包含同名作品。",),
+        )
+
+    async def _subscribe_groups(
+        self,
+        umo: str,
+        sender: str,
+        name: str,
+        title: str,
+        mid: str,
+        url: str,
+        sid: int,
+        cover: str,
+        *,
+        offer: bool = True,
+    ) -> Reply:
+        deps = self._deps
+        # 先提交全源。后续查询异常、用户不回复、机器人重启均不影响订阅生效。
+        sub = Subscription(
+            0,
+            umo,
+            name,
+            url,
+            subject_id=sid,
+            excludes=expand_excludes(await excludes_for(deps, umo)),
+        )
+        try:
+            saved = await deps.store.add_subscription(sub, create_only=True)
+        except ValueError as error:
+            return Reply.plain(str(error))
+        if not saved.enabled:
+            return Reply.plain(f"「{saved.name}」已暂停。请在群管理页确认后恢复，原订阅已保留。")
+        current_mid, current_group = feed_ids(saved.url)
+        if current_mid != mid:
+            return Reply.plain(f"「{name}」已订阅其它来源，未覆盖。请在群管理页换源。")
+
+        async def options() -> tuple[MikanGroup, ...]:
+            if not offer or not deps.conf.rss_pick_source:
+                return ()
+            try:
+                return await asyncio.wait_for(deps.hub.mikan.groups(mid), 10)
+            except Exception:  # noqa: BLE001
+                return ()
+
+        async def baseline() -> None:
+            if deps.conf.rss_first_poll_silent and saved is sub:
+                await self._silence_history(saved)
+
+        groups, _ = await asyncio.gather(options(), baseline())
+        mode = f"已固定发布组 #{current_group}" if current_group else "已订阅全部源"
+        if not groups:
+            return Reply(
+                text=f"「{name}」{mode}。"
+                + (
+                    "暂时没有可选的字幕组或压制组，稍后可重新 /sub 选源。"
+                    if offer and deps.conf.rss_pick_source
+                    else ""
+                ),
+                subscription_name=saved.name,
+            )
+        return await self._offer_card(
+            umo,
+            name=name,
+            title=title,
+            mikan_id=mid,
+            groups=groups,
+            subject_id=saved.subject_id,
+            cover=cover,
+            sub=saved,
+            sender=sender,
+            mode=mode,
         )
 
     async def _mikan_groups(
@@ -191,15 +280,26 @@ class SubscriptionService:
         groups: Sequence[MikanGroup],
         subject_id: int,
         cover: str,
+        sub: Subscription,
+        sender: str,
+        mode: str,
     ) -> Reply:
         """发出选源卡并开一个等待序号的会话。"""
 
         deps = self._deps
         conf = deps.conf
         options = self._build_options(mikan_id, groups)
-        deps.picker.open(
+        if feed_ids(sub.url)[1]:
+            options = (
+                *options,
+                PickOption(0, "全部源", mikan_bangumi_feed(conf.mikan_base, mikan_id)),
+            )
+        session = deps.picker.open(
             umo,
             kind="sub",
+            sender=sender,
+            sub_id=sub.id,
+            original_url=sub.url,
             name=name,
             options=options,
             subject_id=subject_id,
@@ -207,27 +307,29 @@ class SubscriptionService:
         )
         theme, _ = await style_for(deps, umo)
         chosen = await excludes_for(deps, umo)
+        hint = f"3 分钟内回复序号固定一个组，或发「选源 {session.code} 1」。不回复则保持{mode.removeprefix('已订阅').removeprefix('已')}。"
         html = build_picker_card(
             theme,
             title=title or name,
             options=tuple(
                 (str(item.index), item.label, item.detail, " / ".join(item.tags))
-                for item in options
+                for item in options[:PICK_MAX_OPTIONS]
             ),
-            subtitle=f"共 {len(groups)} 个字幕组在发布这部番",
+            subtitle=f"{mode} · {len(groups)} 个字幕组 / 压制组",
             cover=await cover_uri(deps, cover),
-            hint="回复序号即可完成订阅，比如 1。超过 3 分钟不回就作废。",
+            hint=hint,
             excludes=chosen,
             width=conf.card_width,
         )
         plain = "\n".join(
             [
-                f"「{title or name}」在 Mikan 上有这些字幕组，回复序号订阅：",
+                f"「{title or name}」{mode}。可选字幕组 / 压制组：",
                 *(
                     f"{item.index}. {item.label}"
                     + (f"（{' / '.join(item.tags)}）" if item.tags else "")
                     for item in options
                 ),
+                hint,
             ]
         )
         return Reply(
@@ -240,7 +342,8 @@ class SubscriptionService:
                 theme=theme,
                 width=conf.card_width,
             ),
-            notes=(PICK_NOTE,),
+            notes=(PICK_NOTE, session.code),
+            caption="\n".join(f"{o.index}. {o.label}" for o in options[PICK_MAX_OPTIONS:]),
         )
 
     def _build_options(self, mikan_id: str, groups: Sequence[MikanGroup]) -> tuple[PickOption, ...]:
@@ -259,7 +362,7 @@ class SubscriptionService:
                 group_id=group.id,
                 tags=group.tags,
             )
-            for index, group in enumerate(groups[:PICK_MAX_OPTIONS], start=1)
+            for index, group in enumerate(groups, start=1)
         )
 
     async def pick_options(self, name: str) -> tuple[PickOption, ...]:
@@ -276,27 +379,38 @@ class SubscriptionService:
             return ()
         return self._build_options(mikan_id, groups)
 
-    async def choose(self, umo: str, index: int) -> Reply:
-        """用户回了序号：把对应的单组源真正落库。"""
-
+    async def choose(self, umo: str, index: int, *, sender: str = "", code: str = "") -> Reply:
         deps = self._deps
-        session = deps.picker.get(umo)
+        session = deps.picker.get(umo, sender, code=code)
         if session is None:
-            return Reply.plain("这次选源已经过期了，重新发一次 /sub 吧。")
+            return Reply.plain("选源已过期，原订阅保持不变。重新发 /sub 即可再选。")
         option = session.option(index)
         if option is None:
-            return Reply.plain(f"列表里没有第 {index} 项，再看一眼序号。")
-        deps.picker.drop(umo)
-        notes = [f"更新源：{option.label}"]
-        if option.tags:
-            notes.append(f"这个组的发布特征：{' / '.join(option.tags)}")
-        return await self._commit(
-            umo,
-            name=session.name,
-            target=option.url,
-            subject_id=session.subject_id,
-            cover=session.cover,
-            notes=notes,
+            return Reply.plain(f"列表里没有第 {index} 项。")
+        deps.picker.drop(umo, sender, code=session.code)
+        if session.kind != "sub" or not session.sub_id:
+            return Reply.plain("选择已失效，请重新发 /sub。")
+        changed = await deps.store.execute(
+            "UPDATE subscriptions SET url=? WHERE id=? AND umo=? AND name=? AND url=? AND enabled=1 AND subject_id=?",
+            (
+                option.url,
+                session.sub_id,
+                umo,
+                session.name,
+                session.original_url,
+                session.subject_id,
+            ),
+        )
+        if not changed:
+            return Reply.plain("这条订阅已被更改、暂停或移除，未覆盖。请重新发 /sub。")
+        if deps.conf.rss_first_poll_silent and option.url != session.original_url:
+            sub = await deps.store.find_subscription(umo, session.name)
+            if sub and sub.id == session.sub_id and sub.url == option.url:
+                await self._silence_history(sub)
+        return Reply.plain(
+            f"「{session.name}」已切换到{option.label}。"
+            if not option.group_id
+            else f"「{session.name}」已固定为「{option.label}」，只推这个组的新资源。"
         )
 
     async def _commit(
@@ -318,7 +432,13 @@ class SubscriptionService:
             return Reply.plain("这个地址我看不懂，给一个 http(s) 开头的 RSS 链接吧。")
 
         excludes = expand_excludes(await excludes_for(deps, umo))
-        ok, detail, count = await deps.hub.rss.probe(url)
+        existing = await deps.store.find_subscription(umo, name)
+        if existing:
+            return Reply.plain(f"「{name}」已有订阅，保留原来源与过滤条件。请在面板里换源。")
+        try:
+            ok, detail, count = await asyncio.wait_for(deps.hub.rss.probe(url), timeout=12)
+        except Exception as exc:  # noqa: BLE001
+            ok, detail, count = False, type(exc).__name__, 0
         sub = Subscription(
             id=0,
             umo=umo,
@@ -330,7 +450,9 @@ class SubscriptionService:
             error="" if ok else detail,
         )
         try:
-            sub = await deps.store.add_subscription(sub)
+            saved = await deps.store.add_subscription(sub, create_only=True)
+            if saved is not sub:
+                return Reply.plain(f"「{name}」已订阅，原有设置已保留。")
         except ValueError as error:
             return Reply.plain(str(error))
 
@@ -357,7 +479,7 @@ class SubscriptionService:
             tail = f" 等 {len(excludes)} 项" if len(excludes) > 6 else ""
             lines.append(f"已套用本会话排除项：{head}{tail}")
         lines.extend(notes)
-        return await self._notice(
+        reply = await self._notice(
             umo,
             eyebrow="SUBSCRIBE",
             title="订阅已就绪" if ok else "订阅已建立（源暂时不可用）",
@@ -367,20 +489,30 @@ class SubscriptionService:
             link=url,
             stamp="FEED" if ok else "ALERT",
         )
+        reply.subscription_name = sub.name
+        return reply
 
     async def _silence_history(self, sub: Subscription) -> int:
         """把订阅当前已有的条目一次性标记为已读，返回条数。"""
 
         deps = self._deps
         try:
-            items = await deps.hub.rss.poll(sub.url, limit=200, ttl=0)
+            items = await asyncio.wait_for(deps.hub.rss.poll(sub.url, limit=200, ttl=0), timeout=12)
         except Exception as error:  # noqa: BLE001 - 静默失败不影响订阅建立
-            deps.activity.warn("rss", f"{sub.name} 首次入库拉取失败：{error}")
+            deps.activity.warn("rss", f"{sub.name} 初次同步失败 · {type(error).__name__}")
+            reason = type(error).__name__
+            await deps.store.atomic(lambda conn: feeds.failed(conn, sub, reason, False))
             return 0
-        uids = [item.uid for item in items if sub.matches(item.title)]
-        if uids:
-            await deps.store.mark_seen(uids, umo=sub.umo)
-        return len(uids)
+        blocked = await effective_excludes(deps, sub.umo)
+        matched = [
+            item
+            for item in items
+            if sub.matches(item.title) and not blocked_by(item.title, blocked)
+        ]
+        await deps.store.atomic(
+            lambda conn: feeds.collect(conn, sub, matched, deps.conf, baseline_only=True)
+        )
+        return len(matched)
 
     # ------------------------------------------------------------------
     # /sub_exclude
@@ -669,7 +801,7 @@ class SubscriptionService:
             return Reply.plain("JSON 顶层应该是一个对象。")
         counters = await self._deps.store.import_all(payload, umo=umo)
         return Reply.plain(
-            "导入完成：追番 {watchlist} 条、订阅 {subscriptions} 条、偏好 {prefs} 条。".format(
+            "导入完成：追番 {watchlist} 条、订阅 {subscriptions} 条、偏好 {prefs} 条，跳过 {skipped} 条。".format(
                 **counters
             )
         )
@@ -817,82 +949,50 @@ class SubscriptionService:
         except Exception as error:  # noqa: BLE001
             return await self._on_failure(sub, str(error)[:200])
 
-        recovered = bool(sub.error)
-        # 过滤一共三层：单条订阅自带的 「excludes」（走 「sub.matches」）、
-        # 插件配置里的全局排除项、这个会话用 「/sub_exclude」 加的排除项。
-        # 后两层每轮现取而不是订阅时写死：管理员在 Dashboard 改一次就立刻对所有
-        # 老订阅生效，不用再挨个 「/sub_exclude apply」 回刷。
         blocked = await effective_excludes(deps, sub.umo)
         matched = [
             item
             for item in items
             if sub.matches(item.title) and not blocked_by(item.title, blocked)
         ]
-        uids = [item.uid for item in matched]
-        fresh_uids = set(await deps.store.filter_unseen(uids, umo=sub.umo))
-        fresh = [item for item in matched if item.uid in fresh_uids]
-        first_run = sub.last_checked <= 0
-        if uids:
-            await deps.store.mark_seen(uids, umo=sub.umo)
-        await deps.store.set_subscription_state(
-            sub.id,
-            last_checked=time.time(),
-            last_item=matched[0].title if matched else sub.last_item,
-            error="",
-        )
-        if recovered:
-            deps.activity.info("rss", f"{sub.name} 已恢复正常")
-        if not fresh or (first_run and conf.rss_first_poll_silent):
-            return None
-
-        # 同集归并只作用于「本轮要推的新条目」。放在 「filter_unseen」 之后是有意的：
-        # 若先归并再查历史，昨天已推过的那一版会把今天新出的 v2 顶掉，结果什么也不推。
-        # 落选的版本不需要额外记账 —— 上面 「mark_seen」 已经把整批 matched 都记成已读。
-        merged = 0
-        carried = 0
-        if conf.rss_episode_dedup:
-            outcome = dedupe_releases(fresh, prefer=conf.rss_episode_prefer)
-            merged = outcome.merged
-            fresh = list(outcome.kept)
-            fresh, carried = await self._merge_across_polls(sub, fresh)
-        if not fresh:
-            return None
-
-        limited = fresh[: max(1, conf.rss_max_items_per_poll)]
-        hidden = len(fresh) - len(limited)
-        lines = [item.title for item in limited]
-        if hidden:
-            lines.append(f"另有 {hidden} 条本轮没展示，避免刷屏")
-        if merged:
-            lines.append(f"同一集的另外 {merged} 个版本（简繁 / 画质 / 片源）已自动合并")
-        if carried:
-            lines.append(f"另有 {carried} 条是之前推过的那一集的其它版本，已跳过")
         cover = ""
-        if sub.subject_id:
-            subject = await deps.hub.bangumi.subject(sub.subject_id)
-            if subject is not None:
-                cover = subject.image
-        notification = Notification(
-            kind="rss_update",
-            title=sub.name,
-            subtitle=f"{len(fresh)} 条新更新",
-            lines=tuple(lines),
-            link=limited[0].link,
-            cover=cover,
-            payload={
-                "feed_items": limited,
-                "subscription": sub.name,
-                "subject_id": sub.subject_id,
-                "hidden": hidden,
-                "merged": merged,
-                "carried": carried,
-                # 本轮推送里最大的集数，交给调度器回填追番进度。认不出集号就给 0，
-                # 回填端会直接跳过 —— 剧场版、合集、纯资讯源没有集号是正常的。
-                "episode": _peak_episode(limited),
-            },
+        mapping = {}
+        if (
+            sub.subject_id
+            and matched
+            and await deps.store.filter_unseen((item.uid for item in matched), sub.umo)
+        ):
+            try:
+                subject = await deps.hub.bangumi.subject(sub.subject_id)
+                if subject is not None:
+                    cover = subject.image
+                    total = subject.total_episodes or subject.eps
+                    if total and _peak_episode(matched) > total:
+                        episodes = await deps.hub.bangumi.episodes(sub.subject_id)
+                        mapping = {
+                            int(ep.sort): int(ep.ep)
+                            for ep in episodes
+                            if ep.ep > 0
+                            and ep.sort > total
+                            and float(ep.ep).is_integer()
+                            and float(ep.sort).is_integer()
+                        }
+            except Exception as error:  # noqa: BLE001 - 资料缺失不阻塞订阅
+                deps.activity.warn("rss", f"{sub.name} 附加资料暂不可用 · {type(error).__name__}")
+        result = await deps.store.atomic(
+            lambda conn: feeds.collect(
+                conn,
+                sub,
+                matched,
+                conf,
+                cover=cover,
+                episode_map=mapping,
+                filtered=len(items) - len(matched),
+            )
         )
-        deps.activity.info("rss", f"{sub.name} 有 {len(fresh)} 条新更新")
-        return await self.target_for(sub.umo), notification
+        if sub.error:
+            deps.activity.info("rss", f"{sub.name} 已恢复正常")
+        return result
 
     async def _merge_across_polls(
         self, sub: Subscription, fresh: list[FeedItem]
@@ -916,25 +1016,8 @@ class SubscriptionService:
         if window <= 0 or not fresh:
             return fresh, 0
         known = await self._deps.store.recent_episodes(sub.umo, sub.id, window_hours=float(window))
-        keep: list[FeedItem] = []
-        rows: list[tuple[str, str, int, str]] = []
-        skipped = 0
-        for item in fresh:
-            episode = episode_number(item.title)
-            if not episode:
-                # 认不出集数的（剧场版、合集、字幕组公告）不参与归并，原样放行。
-                keep.append(item)
-                continue
-            key = (series_key(item.title), episode)
-            rev = revision(item.title)
-            if known.get(key, 0) >= rev:
-                skipped += 1
-                continue
-            # 同一批里也要更新 「known」：批内归并理论上已收拢，但作品键的推断
-            # 靠字符串启发，万一同批漏了一条也不该重复记账。
-            known[key] = rev
-            keep.append(item)
-            rows.append((key[0], episode, rev, item.title))
+        keep, rows = feeds.merge_prior(fresh, known)
+        skipped = len(fresh) - len(keep)
         if rows:
             await self._deps.store.remember_episodes(sub.umo, sub.id, rows)
         if skipped:
@@ -945,18 +1028,10 @@ class SubscriptionService:
         """记录失败。只在「从正常变为失败」的那一次发告警，避免每轮刷屏。"""
 
         deps = self._deps
-        await deps.store.set_subscription_state(sub.id, last_checked=time.time(), error=detail)
-        deps.activity.warn("rss", f"{sub.name} 拉取失败：{detail}")
-        if sub.error:
-            return None
-        notification = Notification(
-            kind="rss_error",
-            title=f"订阅「{sub.name}」拉不动了",
-            subtitle="下一轮会自动重试，不用管",
-            lines=(f"地址：{sub.url}", f"原因：{detail}"),
-            link=sub.url,
+        deps.activity.warn("rss", f"{sub.name} 拉取失败，将自动重试")
+        return await deps.store.atomic(
+            lambda conn: feeds.failed(conn, sub, detail, deps.conf.rss_error_notify)
         )
-        return await self.target_for(sub.umo), notification
 
     async def target_for(self, umo: str) -> str:
         """订阅通知实际要发到哪个会话（可被 「/sub_session」 改投）。"""
@@ -970,41 +1045,6 @@ class SubscriptionService:
     # ------------------------------------------------------------------
     # 给追番流程用的源推荐
     # ------------------------------------------------------------------
-    async def offer_from_match(self, umo: str, match: MatchResult) -> str:
-        """给 「/追番」 之后的「顺手订阅」开一个等序号的会话。
-
-        上游的做法是把三条 RSS 地址原样打印出来，让用户自己复制粘贴到 「/sub」 ——
-        长 URL 在聊天里既会被折行，又会把整条回复顶过转图阈值，最后变成一张
-        没人看得懂的文字图。这里改成跟选源同一套序号流程：卡片照发，
-        后面只跟一行「回复序号订阅」的短提示，地址留在会话里不外露。
-
-        返回值是要附在卡片后面的提示文本；没有可用源时返回空串。
-        """
-        candidates = self.suggest(match)
-        if not candidates:
-            return ""
-        options = tuple(
-            PickOption(index=index, label=label, url=url)
-            for index, (label, url) in enumerate(candidates[:PICK_MAX_OPTIONS], start=1)
-        )
-        subject = match.subject
-        self._deps.picker.open(
-            umo,
-            kind="watch",
-            name=match.title or (subject.display_name if subject is not None else ""),
-            options=options,
-            subject_id=subject.id if subject is not None else 0,
-            cover=subject.image if subject is not None else "",
-        )
-        minutes = max(1, int(PICK_SESSION_SECONDS // 60))
-        return "\n".join(
-            [
-                "想第一时间知道更新？回复序号即可订阅：",
-                *(f"{item.index}. {item.label}" for item in options),
-                f"（{minutes} 分钟内有效；想按字幕组挑就发 /sub {match.title}）",
-            ]
-        )
-
     def suggest(self, match: MatchResult) -> tuple[tuple[str, str], ...]:
         """一部番可用的订阅源候选，「/追番」 之后顺手推荐给用户。"""
 
@@ -1112,23 +1152,6 @@ def _group_detail(group: MikanGroup) -> str:
         group.samples[0] if group.samples else "",
     ]
     return " · ".join(part for part in parts if part)
-
-
-def _peak_episode(items: Sequence[FeedItem]) -> int:
-    """取一批发布条目里最大的集号，用于回填追番进度。
-
-    取**最大**而非最小：字幕组补档时一轮可能同时发 05、06、07，进度理应跟到 07。
-    「episode_number」 返回的是字符串（保留 「01」 这种前导零的原样），所以这里
-    还要挡掉 「SP」「OVA」 之类非数字的写法。
-    """
-
-    best = 0
-    for item in items:
-        raw = episode_number(item.title)
-        if not raw or not raw.isdigit():
-            continue
-        best = max(best, int(raw))
-    return best
 
 
 def _stamp(moment: float) -> str:

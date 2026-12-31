@@ -1,343 +1,411 @@
 {
   "metadata": {
     "display_name": "Bangumi Nexus",
-    "short_desc": "An all-in-one anime companion: 42 chat commands plus a dashboard page for search, watchlists, feeds, broadcasts and gacha.",
-    "desc": "Bangumi Nexus merges Bangumi, bangumi-data, anime1.me, Nagato Bandou, AGE, Moegirlpedia, Mikan and RSSHub into one cross-source anime index: subject search and the daily calendar, season tables, watchlists with progress tracking, RSS and Mikan subscriptions, a scheduled new-episode broadcast that the AstrBot persona can narrate, random gacha picks, one-way sync from a local ani-rss instance and AutoBangumi webhook intake - all rendered with six polished card themes and managed from a dashboard page."
+    "short_desc": "Manage group follows, release feeds and download alerts. Sync personal Bangumi progress and weekly reports in chat.",
+    "desc": "Anime search, broadcast schedules, personal queues, weekly reports, release groups, library notifications and a group dashboard."
   },
   "config": {
-    "card_theme": {
-      "description": "Default card theme",
-      "hint": "Every card (calendar / subject / watchlist / update / gacha / help) shares this palette. You can also switch it per chat with the theme argument of the help command.",
-      "labels": [
-        "Midnight",
-        "Aurora",
-        "Sakura",
-        "Blueprint",
-        "Paper",
-        "Sunset"
-      ]
-    },
-    "card_renderer": {
-      "description": "Card renderer",
-      "hint": "auto = headless browser -> Pillow -> AstrBot text-to-image -> plain text, falling back step by step. Pick text to always reply with plain text.",
-      "labels": [
-        "auto - fall back step by step (recommended)",
-        "html - headless browser",
-        "raster - draw locally with Pillow",
-        "t2i - AstrBot text-to-image",
-        "text - plain text only"
-      ]
-    },
-    "card_width": {
-      "description": "Card width (pixels)",
-      "hint": "760-1200. Too narrow feels cramped, too wide needs zooming on phones."
-    },
-    "notify_character_limit": {
-      "description": "Main characters per notification card",
-      "hint": "Single-series RSS and Webhook cards include a synopsis, core staff and main character introductions from Bangumi. Default 3, range 0-6. Set 0 to hide characters without hiding the synopsis or staff. Missing data is omitted."
-    },
-    "bangumi_access_token": {
-      "description": "Bangumi access token",
-      "hint": "Optional: read-only endpoints work without it. Generating one at https://next.bgm.tv/demo/access-token raises your quota and reduces 429 errors."
-    },
-    "user_agent": {
-      "description": "Custom User-Agent",
-      "hint": "Leave empty to use the built-in UA. Bangumi asks every client to identify itself in the UA."
-    },
-    "proxy": {
-      "description": "HTTP / SOCKS proxy",
-      "hint": "Such as http://127.0.0.1:7890 or socks5://127.0.0.1:1080. Empty means direct connection."
-    },
-    "http_timeout_seconds": {
-      "description": "Request timeout (seconds)"
-    },
-    "http_max_retries": {
-      "description": "Request retry count",
-      "hint": "Exponential backoff, applied only to timeouts, 5xx and 429."
-    },
-    "cache_ttl_minutes": {
-      "description": "Source cache lifetime (minutes)",
-      "hint": "In-memory cache for slow-changing data such as the calendar, season tables and anime lists. 0 disables caching."
-    },
-    "max_concurrency": {
-      "description": "Maximum concurrent requests",
-      "hint": "How many requests may run at once while fetching covers or batching subject lookups. Too high invites rate limiting."
-    },
-    "search_max_results": {
-      "description": "Maximum search results"
-    },
-    "enable_cross_match": {
-      "description": "Enable cross-source aggregation",
-      "hint": "When on, one card shows the Bangumi score, air time, anime1 watch link, staff and cast from Nagato Bandou, plus the Mikan RSS URL. Turn it off to query Bangumi only, which is faster."
-    },
-    "translate_summary": {
-      "description": "Auto-translate Japanese summaries",
-      "hint": "Uses the LLM provider already configured in AstrBot, so it consumes tokens."
-    },
-    "translate_provider_id": {
-      "description": "LLM provider used for translation",
-      "hint": "Leave empty to use whatever provider the current session is on."
-    },
-    "long_reply_as_card": {
-      "description": "Turn long replies into cards",
-      "hint": "Replies longer than 200 characters or containing several lines are sent as an image instead, to avoid flooding the chat."
-    },
-    "show_watch_text": {
-      "description": "Append text links",
-      "hint": "Append clickable watch, Bangumi and resource links outside cards for queries, watchlist additions, gacha and update notifications. Images contain no URLs. Disable automatic links or use /在线观看 to request them explicitly."
-    },
-    "push_enabled": {
-      "description": "Enable the daily broadcast",
-      "hint": "Pushes the today-on-air card to the target sessions below on a schedule."
-    },
-    "push_time": {
-      "description": "Daily broadcast time",
-      "hint": "24-hour HH:MM. Use commas for several slots, for example 08:30,20:00. Interpreted in the bot host's local timezone."
-    },
-    "push_targets": {
-      "description": "Broadcast targets (UMO)",
-      "hint": "Full unified message origins, such as aiocqhttp:GroupMessage:123456. A group can also subscribe itself by sending the calendar-subscribe command."
-    },
-    "push_max_items": {
-      "description": "Maximum shows per broadcast card"
-    },
-    "push_sort_by": {
-      "description": "Broadcast sort key",
-      "labels": [
-        "Bangumi score",
-        "People watching",
-        "Air time",
-        "Title"
-      ]
-    },
-    "push_sort_order": {
-      "description": "Broadcast sort order",
-      "labels": [
-        "Descending (highest first)",
-        "Ascending (lowest first)"
-      ]
-    },
-    "push_min_score": {
-      "description": "Minimum score for the broadcast",
-      "hint": "Shows rated below this are skipped; 0 disables the filter. Brand-new shows often have no rating yet, so a high value hides them."
-    },
-    "push_min_doing": {
-      "description": "Minimum watchers for the broadcast",
-      "hint": "0 disables the filter."
-    },
-    "push_only_watchlist": {
-      "description": "Broadcast only shows in my watchlist",
-      "hint": "When on, the daily broadcast keeps only titles present in this session's watchlist. If the watchlist is empty the broadcast is skipped instead of sending an empty card."
-    },
-    "persona_reply_enabled": {
-      "description": "Let the AstrBot persona narrate notifications",
-      "hint": "When on, daily broadcasts, RSS updates and Webhook notifications first get one line in the voice of the active persona, sent together with the card. The plugin only supplies the task instruction; the persona itself comes from AstrBot."
-    },
-    "persona_id": {
-      "description": "Persona used for narration",
-      "hint": "Which persona should narrate the notifications. Leave empty to follow the target session's default persona; when neither resolves, only the card is sent."
-    },
-    "persona_provider_id": {
-      "description": "LLM provider used for narration",
-      "hint": "Leave empty to use the provider the target session is currently on. If none resolves, narration is skipped and only the card is sent."
-    },
-    "persona_instruction": {
-      "description": "Narration task instruction",
-      "hint": "Describe only what to do. Do not define a character here - tone and personality come from the AstrBot persona settings."
-    },
-    "persona_max_chars": {
-      "description": "Maximum narration length",
-      "hint": "Longer output is truncated so the persona cannot push the card out of view."
-    },
-    "persona_fallback_line": {
-      "description": "Use a canned line when narration fails",
-      "hint": "The persona call is retried once; if both attempts fail (rate limits, gateway hiccups) a fixed sentence fills the narration slot so the card layout stays consistent. Turn this off to leave the slot empty instead."
-    },
-    "rss_enabled": {
-      "description": "Enable RSS polling"
-    },
-    "rss_interval_minutes": {
-      "description": "RSS polling interval (minutes)",
-      "hint": "Minimum 5. Neither Mikan nor RSSHub enjoys being hammered; 15-30 minutes is plenty."
-    },
-    "rss_max_items_per_poll": {
-      "description": "Maximum items pushed per feed per poll",
-      "hint": "Keeps a feed that suddenly returns dozens of items from flooding the chat; the rest is recorded but not pushed."
-    },
-    "rss_first_poll_silent": {
-      "description": "Skip history on a feed's first poll",
-      "hint": "Strongly recommended: otherwise a fresh subscription replays its whole backlog immediately."
-    },
-    "rss_pick_source": {
-      "description": "Ask which fansub group to follow",
-      "hint": "When on, «/sub <title>» first lists the fansub groups Mikan has for that show and only subscribes after you reply with a number, which avoids duplicate pushes from every group. When off, the keyword search source is used instead."
-    },
-    "rss_history_days": {
-      "description": "Days to keep deduplication records"
-    },
-    "rss_auto_progress": {
-      "description": "Backfill watch progress from RSS pushes",
-      "hint": "After episode N is pushed successfully, move the matching watchlist entry to episode N. Forward only, capped by total episodes, one best-matching entry per title; dropped titles are left alone."
-    },
-    "global_excludes": {
-      "description": "Global exclusions",
-      "hint": "Applies to every session unconditionally, so you do not have to repeat it per group. Accepts preset names (简体 / 繁体 / 720p / Baha …, listed by «/sub_exclude preset») or any keyword; a match anywhere in the title skips that item. Per-session exclusions stack on top of this list."
-    },
-    "rss_episode_dedup": {
-      "description": "Push only one release per episode",
-      "hint": "A fansub group often re-encodes the same episode from Baha / ABEMA / CR / B-Global and then ships simplified and traditional, 1080p and 720p variants of each — four to six items for one episode. When on, only one release per episode is pushed, chosen by «Episode preference order»; the rest is skipped silently, and a revision such as «01v2» wins over the original. Releases with no detectable episode number (movies, batches, announcements) are never merged. Note that merging is first-come-first-served: when the sources land on different days, whichever arrives first is the one you get, so use excludes if you want to lock a specific source."
-    },
-    "rss_episode_dedup_window_hours": {
-      "description": "Cross-poll merge window for episodes (hours)",
-      "hint": "The four sources for one episode often land on different days (one to five days apart in practice). Merging inside a single poll only is not enough: the first arrival is pushed right away and the later ones look like brand-new items on the next poll. With this window on, once an episode has been pushed, other releases of that same episode arriving within the window are skipped silently; revisions such as «01v2» are still pushed. 0 = off, merge inside a single poll only; 48 is recommended."
-    },
-    "rss_episode_prefer": {
-      "description": "Preference order for episode merging",
-      "hint": "Earlier entries weigh more; only used when episode merging is on. Available tags: 简体 / 繁体 / 简繁 / 2160p / 1080p / 720p / Baha / ABEMA / CR / B-Global / 内嵌 / 外挂 / MKV / MP4 and so on."
-    },
-    "rsshub_base": {
-      "description": "RSSHub instance URL",
-      "hint": "Used to expand /rsshub routes into full URLs. A self-hosted instance is more reliable."
-    },
-    "mikan_base": {
-      "description": "Mikan Project URL",
-      "hint": "Used to build per-show RSS feeds. Switch to a mirror domain if the main site is slow for you."
-    },
-    "webhook_enabled": {
-      "description": "Accept downloader webhooks",
-      "hint": "Exposes an HTTP endpoint so downloaders such as ani-rss and AutoBangumi can push events like download-started, download-complete, missing-episode and season-finished. ani-rss Chinese action names and emoji are recognised too."
-    },
-    "webhook_path": {
-      "description": "Webhook path",
-      "hint": "The full URL becomes http(s)://<your-astrbot>/api/<this path>."
-    },
-    "webhook_token": {
-      "description": "Webhook verification token",
-      "hint": "Empty means no verification, which is not recommended. Once set, requests must carry a matching X-Webhook-Token header."
-    },
-    "webhook_notify_watchers": {
-      "description": "Notify only sessions tracking the show",
-      "hint": "Besides the fixed targets, sessions whose watchlist contains the show also get notified. Handy when one downloader serves several groups without cross-flooding them."
-    },
-    "webhook_auto_progress": {
-      "description": "Advance watch progress on new episodes",
-      "hint": "When a download-complete or import event arrives, move the matching watchlist entry to that episode. It only moves forward, never back. On by default, matching the RSS side (rss_auto_progress)."
-    },
-    "webhook_auto_watch": {
-      "description": "Add to watchlist on first push",
-      "hint": "When a show is pushed for the first time and the webhook notify targets do not track it yet, add an entry and backfill its progress in the same request. Titles already present are never duplicated, dropped ones are never revived, and a name-only entry is created when Bangumi has no match. Turn it off and you must run /追番 once before progress starts moving."
-    },
-    "webhook_port": {
-      "description": "Standalone webhook port",
-      "hint": "0 keeps it off, meaning only the AstrBot dashboard route /api/plug/ is used and a logged-in dashboard session is required. Setting 1-65535 starts a tiny extra HTTP server dedicated to webhooks so AutoBangumi can reach it directly; a webhook token is mandatory in that case, otherwise the listener refuses to start."
-    },
-    "webhook_bind": {
-      "description": "Webhook bind address",
-      "hint": "The interface the standalone listener binds to. Use 127.0.0.1 when the downloader runs on the same machine so nothing else can reach it."
-    },
-    "webhook_silent_kinds": {
-      "description": "Silent events (book-keeping only)",
-      "hint": "Events listed here still advance watch progress but never render a card. When ani-rss has both download-started and download-complete enabled, list download-complete here to avoid two messages per episode. Chinese action names and internal ids both work."
-    },
-    "webhook_targets": {
-      "description": "Webhook-only push targets (UMO)",
-      "hint": "Applies to the webhook chain only; leave empty to reuse the broadcast targets above. Use it when download notices belong in a group chat while the daily digest should stay in a direct message."
-    },
-    "dedup_window_seconds": {
-      "description": "Notification deduplication window (seconds)",
-      "hint": "The same notification arriving twice inside the window is sent only once."
-    },
-    "anime1_enabled": {
-      "description": "Enable the anime1.me watch index",
-      "hint": "Provides watch links and the anime list. That site is a third-party aggregator; links are indexed only."
-    },
-    "anime1_refresh_hours": {
-      "description": "anime1 refresh hours",
-      "hint": "Whole hours separated by commas, for example 1,13,22. Empty disables automatic refresh."
-    },
-    "default_platform_id": {
-      "description": "Default platform adapter ID",
-      "hint": "Used to build a full unified message origin when a webhook target only carries a user or group ID."
-    },
-    "send_max_retries": {
-      "description": "Delivery retry count"
-    },
-    "send_retry_delay_seconds": {
-      "description": "Base delivery retry delay (seconds)",
-      "hint": "Exponential backoff: attempt N waits delay x 2^(N-1)."
-    },
-    "send_concurrency": {
-      "description": "Maximum concurrent deliveries",
-      "hint": "How many sessions receive a message at the same time. Too high can trip platform rate limits."
-    },
-    "gacha_source": {
-      "description": "Gacha data source",
-      "hint": "bangumi = the Bangumi daily calendar, stable and scored; yuc = the Nagato Bandou season table with staff, cast and genres, but unreachable from some hosts; auto = try Bangumi first and fall back to yuc.",
-      "labels": [
-        "auto - Bangumi first, yuc as fallback",
-        "yuc - Nagato Bandou season table",
-        "bangumi - Bangumi daily calendar"
-      ]
-    },
-    "webui_enabled": {
-      "description": "Enable the dashboard page",
-      "hint": "When off no web route is registered at all; chat commands keep working."
-    },
-    "webui_theme": {
-      "description": "Default WebUI theme",
-      "hint": "Used the first time the page opens; after that the theme picked in the page wins.",
-      "labels": [
-        "Midnight",
-        "Aurora",
-        "Sakura",
-        "Blueprint",
-        "Paper",
-        "Sunset"
-      ]
-    },
-    "anirss_enabled": {
-      "description": "Enable ani-rss sync",
-      "hint": "Pull subscriptions and download progress from a local ani-rss instance into the plugin watchlist. Read-only: it never writes back to ani-rss."
-    },
-    "anirss_base": {
-      "description": "ani-rss address",
-      "hint": "For example http://192.168.1.10:7789 (default port 7789). A trailing /api can be omitted. Must be reachable from the machine running AstrBot."
-    },
-    "anirss_api_key": {
-      "description": "ani-rss API key",
-      "hint": "Found in the ani-rss settings page. Preferred over username/password."
-    },
-    "anirss_username": {
-      "description": "ani-rss username",
-      "hint": "Fallback when no API key is available: log in to exchange for a token."
-    },
-    "anirss_password": {
-      "description": "ani-rss password",
-      "hint": "Goes with the username. ani-rss posts credentials in plain text, so prefer an API key over HTTPS when exposed to the internet."
-    },
-    "anirss_sync_interval_minutes": {
-      "description": "Automatic sync interval (minutes)",
-      "hint": "0 disables automatic sync, leaving only the «anirss sync» command and the WebUI button. Default 60, maximum 1440."
-    },
-    "anirss_sync_targets": {
-      "description": "Sessions to sync into",
-      "hint": "Watchlists are stored per session, so the target must be explicit, e.g. aiocqhttp:GroupMessage:123456. Sync reports also go only to these sessions. Empty means automatic sync does nothing."
-    },
-    "anirss_sync_watchlist": {
-      "description": "Sync into watchlist entries",
-      "hint": "Write every ani-rss title into the watchlist and backfill progress from its downloaded episode count (forward only)."
-    },
-    "anirss_sync_subscriptions": {
-      "description": "Also create RSS subscriptions",
-      "hint": "Off by default. ani-rss already polls those feeds, so subscribing again causes duplicate notifications; only enable it when downloads stay in ani-rss but notifications should come from AstrBot."
-    },
-    "anirss_notify_on_change": {
-      "description": "Report when a sync changes something",
-      "hint": "Sends a summary card to the target sessions when titles are added, progress moves forward, or entries go missing. Silent when nothing changed."
-    },
-    "anirss_verify_tls": {
-      "description": "Verify the ani-rss HTTPS certificate",
-      "hint": "Only turn this off for a self-signed reverse proxy. It has no effect over plain http://."
+    "tracking": {
+      "description": "Following and personal activity",
+      "watch_updates_enabled": {
+        "description": "Followed episode notifications",
+        "hint": "Check regular episode air dates. The first scan is silent. Individual groups can opt out."
+      },
+      "watch_interval_minutes": {
+        "description": "Check interval (minutes)",
+        "hint": "10–1440. Groups share episode lookups."
+      },
+      "sequel_enabled": {
+        "description": "Sequel alerts",
+        "hint": "Suggest explicitly related TV sequels. Following requires confirmation."
+      },
+      "personal_sync_minutes": {
+        "description": "Personal Bangumi sync interval (minutes)",
+        "hint": "Read public anime collections for linked accounts. Set 0 for manual sync."
+      },
+      "weekly_time": {
+        "description": "Weekly report time (Monday)",
+        "hint": "Send the previous calendar week in China Standard Time only to opted-in chats."
+      }
+    },
+    "rss": {
+      "description": "Release feeds",
+      "rss_enabled": {
+        "description": "Enable RSS polling"
+      },
+      "rss_interval_minutes": {
+        "description": "RSS polling interval (minutes)",
+        "hint": "Minimum 5. Neither Mikan nor RSSHub enjoys being hammered; 15-30 minutes is plenty."
+      },
+      "rss_pick_source": {
+        "description": "Offer release groups after subscribing",
+        "hint": "Title subscriptions start with all releases. The requester can select one group within 3 minutes."
+      },
+      "rss_first_poll_silent": {
+        "description": "Skip history on a feed's first poll",
+        "hint": "Strongly recommended: otherwise a fresh subscription replays its whole backlog immediately."
+      },
+      "rss_error_notify": {
+        "description": "Send feed errors to chats",
+        "hint": "Off by default. Errors stay in the dashboard and polling continues."
+      },
+      "rss_max_items_per_poll": {
+        "description": "Maximum items pushed per feed per poll",
+        "hint": "Keeps a feed that suddenly returns dozens of items from flooding the chat; the rest is recorded but not pushed."
+      },
+      "global_excludes": {
+        "description": "Global exclusions",
+        "hint": "Ignore matching titles in every feed. Group and feed filters also apply. Use the bilingual preset for dual-language releases."
+      },
+      "rss_episode_dedup": {
+        "description": "Push only one release per episode",
+        "hint": "Merge same-episode variants in each subscription. Turn off to receive every release from all groups."
+      },
+      "rss_episode_prefer": {
+        "description": "Preference order for episode merging",
+        "hint": "Rank variants in one poll by these preferences. The first matching release wins across polls."
+      },
+      "rss_episode_dedup_window_hours": {
+        "description": "Cross-poll merge window for episodes (hours)",
+        "hint": "Suppress duplicate episodes across polls, except higher revisions. Set 0 to merge only within each poll."
+      },
+      "rss_history_days": {
+        "description": "Days to keep deduplication records"
+      },
+      "rss_auto_progress": {
+        "description": "Record released episodes",
+        "hint": "Store release facts for the owning group without changing watch progress."
+      },
+      "mikan_base": {
+        "description": "Mikan Project URL",
+        "hint": "Used to build per-show RSS feeds. Switch to a mirror domain if the main site is slow for you."
+      },
+      "rsshub_base": {
+        "description": "RSSHub instance URL",
+        "hint": "Used to expand /rsshub routes into full URLs. A self-hosted instance is more reliable."
+      }
+    },
+    "webhook": {
+      "description": "Download and library notifications",
+      "webhook_enabled": {
+        "description": "Accept downloader webhooks",
+        "hint": "Exposes an HTTP endpoint so downloaders such as ani-rss and AutoBangumi can push events like download-started, download-complete, missing-episode and season-finished. ani-rss Chinese action names and emoji are recognised too."
+      },
+      "webhook_targets": {
+        "description": "Webhook-only push targets (UMO)",
+        "hint": "Dedicated recipients. Leave empty to rely on explicit per-group rules. Calendar recipients do not receive webhooks automatically."
+      },
+      "webhook_notify_watchers": {
+        "description": "Allow watchlist filtering",
+        "hint": "Choose recipients per group. Following alone never opts a chat into downloads."
+      },
+      "webhook_auto_watch": {
+        "description": "Also follow downloads in fixed groups",
+        "hint": "Only applies to opted-in fixed targets. Selection mode never expands the list."
+      },
+      "webhook_auto_progress": {
+        "description": "Record library progress",
+        "hint": "Record download and import separately. Excluded from viewing statistics."
+      },
+      "webhook_silent_kinds": {
+        "description": "Silent events (book-keeping only)",
+        "hint": "List action names or event IDs such as download_start. Record enabled download or library events without sending cards or changing watch progress."
+      },
+      "webhook_path": {
+        "description": "Webhook path",
+        "hint": "Default path for the standalone listener. Prefix it with /api/plug/ for dashboard routes."
+      },
+      "webhook_token": {
+        "description": "Webhook verification token",
+        "hint": "Required for the standalone listener. Send the same value via the X-Webhook-Token header."
+      },
+      "webhook_port": {
+        "description": "Standalone webhook port",
+        "hint": "0 disables the standalone listener. A listening port requires a token and bind address."
+      },
+      "webhook_bind": {
+        "description": "Webhook bind address",
+        "hint": "The interface the standalone listener binds to. Use 127.0.0.1 when the downloader runs on the same machine so nothing else can reach it."
+      },
+      "dedup_window_seconds": {
+        "description": "Notification deduplication window (seconds)",
+        "hint": "The same notification arriving twice inside the window is sent only once."
+      }
+    },
+    "push": {
+      "description": "Broadcast calendar",
+      "push_enabled": {
+        "description": "Enable the daily broadcast",
+        "hint": "Pushes the today-on-air card to the target sessions below on a schedule."
+      },
+      "push_time": {
+        "description": "Daily broadcast time",
+        "hint": "24-hour HH:MM. Use commas for several slots, for example 08:30,20:00. Interpreted in the bot host's local timezone."
+      },
+      "push_targets": {
+        "description": "Broadcast targets (UMO)",
+        "hint": "Full unified message origins, such as aiocqhttp:GroupMessage:123456. A group can also subscribe itself by sending the calendar-subscribe command."
+      },
+      "push_only_watchlist": {
+        "description": "Filter global calendar by watchlist",
+        "hint": "Filter the global calendar. A separate daily list can be scheduled per group."
+      },
+      "push_max_items": {
+        "description": "Maximum shows per broadcast card"
+      },
+      "push_sort_by": {
+        "description": "Broadcast sort key",
+        "labels": [
+          "Bangumi score",
+          "People watching",
+          "Air time",
+          "Title"
+        ]
+      },
+      "push_sort_order": {
+        "description": "Broadcast sort order",
+        "labels": [
+          "Descending (highest first)",
+          "Ascending (lowest first)"
+        ]
+      },
+      "push_min_score": {
+        "description": "Minimum score for the broadcast",
+        "hint": "Shows rated below this are skipped; 0 disables the filter. Brand-new shows often have no rating yet, so a high value hides them."
+      },
+      "push_min_doing": {
+        "description": "Minimum watchers for the broadcast",
+        "hint": "0 disables the filter."
+      }
+    },
+    "render": {
+      "description": "Cards and dashboard",
+      "card_theme": {
+        "description": "Default card theme",
+        "hint": "Classic palettes plus three distinct layouts. Override per group in the dashboard.",
+        "labels": [
+          "Midnight",
+          "Aurora",
+          "Sakura",
+          "Blueprint",
+          "Paper",
+          "Sunset",
+          "Folio",
+          "Cinema",
+          "Transit"
+        ]
+      },
+      "card_renderer": {
+        "description": "Card renderer",
+        "hint": "auto = headless browser -> Pillow -> AstrBot text-to-image -> plain text, falling back step by step. Pick text to always reply with plain text.",
+        "labels": [
+          "auto - fall back step by step (recommended)",
+          "html - headless browser",
+          "raster - draw locally with Pillow",
+          "t2i - AstrBot text-to-image",
+          "text - plain text only"
+        ]
+      },
+      "card_width": {
+        "description": "Card width (pixels)",
+        "hint": "760-1200. Too narrow feels cramped, too wide needs zooming on phones."
+      },
+      "compact_notices": {
+        "description": "Compact notifications",
+        "hint": "Omit synopses, cast and staff from alerts. Details are still available in search."
+      },
+      "notify_character_limit": {
+        "description": "Main characters per notification card",
+        "hint": "Maximum number of main characters in expanded notices. Use 0–6. Set 0 to hide characters."
+      },
+      "show_watch_text": {
+        "description": "Append text links",
+        "hint": "Append clickable watch, Bangumi and resource links outside cards for queries, watchlist additions, gacha and update notifications. Images contain no URLs. Disable automatic links or use /在线观看 to request them explicitly."
+      },
+      "long_reply_as_card": {
+        "description": "Turn long replies into cards",
+        "hint": "Replies longer than 200 characters or containing several lines are sent as an image instead, to avoid flooding the chat."
+      },
+      "webui_enabled": {
+        "description": "Enable the dashboard page",
+        "hint": "When off no web route is registered at all; chat commands keep working."
+      },
+      "webui_theme": {
+        "description": "Default WebUI theme",
+        "hint": "Used the first time the page opens; after that the theme picked in the page wins.",
+        "labels": [
+          "Midnight",
+          "Aurora",
+          "Sakura",
+          "Blueprint",
+          "Paper",
+          "Sunset",
+          "Folio",
+          "Cinema",
+          "Transit"
+        ]
+      }
+    },
+    "persona": {
+      "description": "Persona and translation",
+      "persona_reply_enabled": {
+        "description": "Let the AstrBot persona narrate notifications",
+        "hint": "When on, daily broadcasts, RSS updates and Webhook notifications first get one line in the voice of the active persona, sent together with the card. The plugin only supplies the task instruction; the persona itself comes from AstrBot."
+      },
+      "persona_id": {
+        "description": "Persona used for narration",
+        "hint": "Which persona should narrate the notifications. Leave empty to follow the target session's default persona; when neither resolves, only the card is sent."
+      },
+      "persona_provider_id": {
+        "description": "Persona providers (in order)",
+        "hint": "Try providers in list order. Leave empty for the session default. Reorder in the plugin page."
+      },
+      "persona_instruction": {
+        "description": "Narration task instruction",
+        "hint": "Describe only what to do. Do not define a character here - tone and personality come from the AstrBot persona settings."
+      },
+      "persona_max_chars": {
+        "description": "Maximum narration length",
+        "hint": "Longer output is truncated so the persona cannot push the card out of view."
+      },
+      "persona_fallback_line": {
+        "description": "Use a canned line when narration fails",
+        "hint": "The persona call is retried once; if both attempts fail (rate limits, gateway hiccups) a fixed sentence fills the narration slot so the card layout stays consistent. Turn this off to leave the slot empty instead."
+      },
+      "translate_summary": {
+        "description": "Auto-translate Japanese summaries",
+        "hint": "Uses the LLM provider already configured in AstrBot, so it consumes tokens."
+      },
+      "translate_provider_id": {
+        "description": "Translation providers (in order)",
+        "hint": "Try providers in order and keep the original text if all fail."
+      },
+      "llm_timeout_seconds": {
+        "description": "Timeout per provider (seconds)",
+        "hint": "Try the next provider on timeout, errors, empty output or an incorrect episode number."
+      }
+    },
+    "search": {
+      "description": "Search and catalogues",
+      "bangumi_access_token": {
+        "description": "Bangumi access token",
+        "hint": "Optional: read-only endpoints work without it. Generating one at https://next.bgm.tv/demo/access-token raises your quota and reduces 429 errors."
+      },
+      "search_max_results": {
+        "description": "Maximum search results"
+      },
+      "enable_cross_match": {
+        "description": "Enable cross-source aggregation",
+        "hint": "When on, one card shows the Bangumi score, air time, anime1 watch link, staff and cast from Nagato Bandou, plus the Mikan RSS URL. Turn it off to query Bangumi only, which is faster."
+      },
+      "gacha_source": {
+        "description": "Gacha data source",
+        "hint": "bangumi = the Bangumi daily calendar, stable and scored; yuc = the Nagato Bandou season table with staff, cast and genres, but unreachable from some hosts; auto = try Bangumi first and fall back to yuc.",
+        "labels": [
+          "auto - Bangumi first, yuc as fallback",
+          "yuc - Nagato Bandou season table",
+          "bangumi - Bangumi daily calendar"
+        ]
+      },
+      "anime1_enabled": {
+        "description": "Enable the anime1.me watch index",
+        "hint": "Provides watch links and the anime list. That site is a third-party aggregator; links are indexed only."
+      },
+      "anime1_refresh_hours": {
+        "description": "anime1 refresh hours",
+        "hint": "Whole hours separated by commas, for example 1,13,22. Empty disables automatic refresh."
+      }
+    },
+    "anirss": {
+      "description": "ani-rss integration",
+      "anirss_enabled": {
+        "description": "Enable ani-rss sync",
+        "hint": "Read subscriptions and downloads from ani-rss. Scheduled sync uses the configured targets. Manual sync is scoped to the active group."
+      },
+      "anirss_base": {
+        "description": "ani-rss address",
+        "hint": "For example http://192.168.1.10:7789 (default port 7789). A trailing /api can be omitted. Must be reachable from the machine running AstrBot."
+      },
+      "anirss_api_key": {
+        "description": "ani-rss API key",
+        "hint": "Found in the ani-rss settings page. Preferred over username/password."
+      },
+      "anirss_username": {
+        "description": "ani-rss username",
+        "hint": "Fallback when no API key is available: log in to exchange for a token."
+      },
+      "anirss_password": {
+        "description": "ani-rss password",
+        "hint": "Goes with the username. ani-rss posts credentials in plain text, so prefer an API key over HTTPS when exposed to the internet."
+      },
+      "anirss_sync_interval_minutes": {
+        "description": "Automatic sync interval (minutes)",
+        "hint": "0 disables automatic sync, leaving only the «anirss sync» command and the WebUI button. Default 60, maximum 1440."
+      },
+      "anirss_sync_targets": {
+        "description": "Sessions to sync into",
+        "hint": "Watchlists are stored per session, so the target must be explicit, e.g. aiocqhttp:GroupMessage:123456. Sync reports also go only to these sessions. Empty means automatic sync does nothing."
+      },
+      "anirss_sync_watchlist": {
+        "description": "Sync into watchlist entries",
+        "hint": "Add missing group entries and store download progress separately. Preserve group and personal progress, including dropped titles."
+      },
+      "anirss_sync_subscriptions": {
+        "description": "Also create RSS subscriptions",
+        "hint": "Off by default. ani-rss already polls those feeds, so subscribing again causes duplicate notifications; only enable it when downloads stay in ani-rss but notifications should come from AstrBot."
+      },
+      "anirss_notify_on_change": {
+        "description": "Report when a sync changes something",
+        "hint": "Send a summary to the affected group when titles, downloads, or links change."
+      },
+      "anirss_verify_tls": {
+        "description": "Verify the ani-rss HTTPS certificate",
+        "hint": "Only turn this off for a self-signed reverse proxy. It has no effect over plain http://."
+      }
+    },
+    "delivery": {
+      "description": "Delivery and retries",
+      "default_platform_id": {
+        "description": "Default platform adapter ID",
+        "hint": "Used to build a full unified message origin when a webhook target only carries a user or group ID."
+      },
+      "send_max_retries": {
+        "description": "Delivery retry count"
+      },
+      "send_retry_delay_seconds": {
+        "description": "Base delivery retry delay (seconds)",
+        "hint": "Exponential backoff: attempt N waits delay x 2^(N-1)."
+      },
+      "send_concurrency": {
+        "description": "Maximum concurrent deliveries",
+        "hint": "How many sessions receive a message at the same time. Too high can trip platform rate limits."
+      }
+    },
+    "network": {
+      "description": "Network and cache",
+      "user_agent": {
+        "description": "Custom User-Agent",
+        "hint": "Leave empty to use the built-in UA. Bangumi asks every client to identify itself in the UA."
+      },
+      "proxy": {
+        "description": "HTTP / SOCKS proxy",
+        "hint": "Such as http://127.0.0.1:7890 or socks5://127.0.0.1:1080. Empty means direct connection."
+      },
+      "http_timeout_seconds": {
+        "description": "Request timeout (seconds)"
+      },
+      "http_max_retries": {
+        "description": "Request retry count",
+        "hint": "Exponential backoff, applied only to timeouts, 5xx and 429."
+      },
+      "cache_ttl_minutes": {
+        "description": "Source cache lifetime (minutes)",
+        "hint": "In-memory cache for slow-changing data such as the calendar, season tables and anime lists. 0 disables caching."
+      },
+      "max_concurrency": {
+        "description": "Maximum concurrent requests",
+        "hint": "How many requests may run at once while fetching covers or batching subject lookups. Too high invites rate limiting."
+      }
     }
   },
   "pages": {

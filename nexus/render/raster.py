@@ -360,7 +360,7 @@ def _layout(
         y += unit(30)
 
     ops.insert(0, _Op("hero-bg", 0, hero_height))
-    return ops, y + unit(_PAD)
+    return ops, y + 2 * unit(_PAD) + unit(8)
 
 
 def _chip_rows(chips: Sequence[str], font, max_width: int, unit) -> list[list[tuple[str, int]]]:
@@ -370,7 +370,7 @@ def _chip_rows(chips: Sequence[str], font, max_width: int, unit) -> list[list[tu
     used = 0
     gap = unit(7)
     for chip in chips:
-        text = str(chip)
+        text = _ellipsize(str(chip), font, max_width - unit(24))
         chip_width = _measure(text, font) + unit(24)
         if used + chip_width > max_width and rows[-1]:
             rows.append([])
@@ -397,7 +397,7 @@ def render(
     canvas_width = int(logical_width * factor)
 
     def size(base: int) -> int:
-        return max(8, round(base * factor))
+        return max(1, round(base * factor))
 
     fonts = {
         "eyebrow": _font(size(12), bold=True),
@@ -408,7 +408,13 @@ def render(
         "body": _font(size(15)),
         "footer": _font(size(12)),
     }
-    ops, total_height = _layout(card, canvas_width, fonts, size)
+    # 让站台的线路栏与银幕的票根真正占据横向空间，换行在绘制前完成。
+    design = resolved.key
+    extra_left = size(40) if design == "transit" else 0
+    extra_right = size(66) if design == "cinema" else 0
+    if design == "folio":
+        fonts["title"] = _font(size(32), bold=True)
+    ops, total_height = _layout(card, canvas_width - extra_left - extra_right, fonts, size)
 
     palette = resolved.palette
     base = palette.canvas_from
@@ -429,8 +435,8 @@ def render(
         width=max(1, size(1)),
     )
 
-    left = pad + size(_SHEET_PAD_X)
-    right = canvas_width - pad - size(_SHEET_PAD_X)
+    left = pad + size(_SHEET_PAD_X) + extra_left
+    right = canvas_width - pad - size(_SHEET_PAD_X) - extra_right
     text_colour = _rgb(palette.text)
     muted = _rgb(palette.muted)
     faint = _rgb(palette.faint)
@@ -438,6 +444,11 @@ def render(
     chip_fill = _flat(palette.chip, blend(palette.surface, base))
     chip_text = _rgb(palette.chip_text)
     border = _flat(palette.border, blend(palette.surface, base))
+
+    def hero_x(value: str, font) -> int:
+        if design == "cinema":
+            return left + max(0, (right - left - _measure(value, font)) // 2)
+        return left
 
     for op in ops:
         top = pad + op.y
@@ -454,23 +465,42 @@ def render(
             )
             continue
         if op.kind in {"hero-rule", "footer-rule"}:
+            if design == "folio":
+                draw.line(
+                    (left, top - size(4), right, top - size(4)), fill=text_colour, width=size(1)
+                )
+            if design == "cinema":
+                for pos in range(left, right - size(13), size(22)):
+                    draw.rectangle((pos, top - size(3), pos + size(11), top + size(3)), fill=border)
+                continue
             draw.rectangle((left, top, right, top + max(1, size(1) - 1)), fill=border)
             continue
         if op.kind == "eyebrow":
-            draw.text((left, top), _spaced(op.text), font=fonts["eyebrow"], fill=accent)
+            label = _ellipsize(_spaced(op.text), fonts["eyebrow"], right - left)
+            draw.text(
+                (hero_x(label, fonts["eyebrow"]), top), label, font=fonts["eyebrow"], fill=accent
+            )
             continue
         if op.kind == "title":
-            draw.text((left, top), op.text, font=fonts["title"], fill=text_colour)
+            draw.text(
+                (hero_x(op.text, fonts["title"]), top),
+                op.text,
+                font=fonts["title"],
+                fill=text_colour,
+            )
             continue
         if op.kind == "sub":
-            draw.text((left, top), op.text, font=fonts["sub"], fill=muted)
+            draw.text((hero_x(op.text, fonts["sub"]), top), op.text, font=fonts["sub"], fill=muted)
             continue
         if op.kind == "chips":
             x = left
+            if design == "cinema":
+                used = sum(w + size(7) for _, w in op.payload) - size(7)
+                x += max(0, (right - left - used) // 2)
             for text, chip_width in op.payload:
                 draw.rounded_rectangle(
                     (x, top, x + chip_width, top + size(26)),
-                    radius=size(13),
+                    radius=size(3 if design in {"cinema", "transit", "folio"} else 13),
                     fill=chip_fill,
                     outline=border,
                     width=1,
@@ -479,7 +509,8 @@ def render(
                 x += chip_width + size(7)
             continue
         if op.kind == "heading":
-            draw.text((left, top), op.text, font=fonts["heading"], fill=text_colour)
+            title = _ellipsize(op.text, fonts["heading"], right - left)
+            draw.text((left, top), title, font=fonts["heading"], fill=text_colour)
             head_width = _measure(op.text, fonts["heading"])
             rule_left = left + head_width + size(12)
             mid = top + size(12)
@@ -501,14 +532,48 @@ def render(
             draw.text((left + indent, top), op.text, font=fonts["body"], fill=muted)
             continue
         if op.kind == "footer":
-            draw.text((left, top), op.text, font=fonts["footer"], fill=faint)
             stamp = "BANGUMI NEXUS"
             stamp_width = _measure(stamp, fonts["footer"])
+            label = _ellipsize(op.text, fonts["footer"], right - left - stamp_width - size(16))
+            draw.text((left, top), label, font=fonts["footer"], fill=faint)
             draw.text((right - stamp_width, top), stamp, font=fonts["footer"], fill=faint)
             continue
 
-    # 顶部一条强调色细线，和 HTML 卡 hero 的渐变呼应
-    draw.rectangle((pad + radius, pad, canvas_width - pad - radius, pad + size(3)), fill=accent)
+    if design == "cinema":
+        x = canvas_width - pad - extra_right
+        draw.rectangle((x, pad, canvas_width - pad, total_height - pad), fill=accent)
+        for y in range(pad, total_height - pad, size(11)):
+            draw.line((x, y, x, y + size(4)), fill=base, width=size(2))
+        for i, ch in enumerate("NEXUS"):
+            draw.text((x + size(25), pad + size(18 + i * 18)), ch, font=fonts["chip"], fill=base)
+        for y in range(total_height - pad - size(45), total_height - pad - size(15), size(4)):
+            draw.line((x + size(12), y, x + size(54), y), fill=base, width=size(1))
+    elif design == "transit":
+        track = pad + size(32)
+        nodes = [
+            pad + op.y + size(12)
+            for op in ops
+            if op.kind in {"title", "heading", "bullet", "footer"}
+        ]
+        if nodes:
+            draw.line((track, nodes[0], track, nodes[-1]), fill=accent, width=size(4))
+            for y in nodes:
+                dot = size(8)
+                draw.ellipse(
+                    (track - dot, y - dot, track + dot, y + dot),
+                    fill="white",
+                    outline=accent,
+                    width=size(4),
+                )
+        draw.line((pad + radius, pad, canvas_width - pad - radius, pad), fill=accent, width=size(6))
+    elif design == "folio":
+        for y in (pad + size(10), total_height - pad - size(10)):
+            draw.line((left, y, right, y), fill=text_colour, width=size(1))
+        x = right - size(32)
+        draw.rectangle((x, pad + size(8), right, pad + size(42)), fill=accent)
+        draw.text((x + size(7), pad + size(13)), "映", font=fonts["heading"], fill="white")
+    else:
+        draw.rectangle((pad + radius, pad, canvas_width - pad - radius, pad + size(3)), fill=accent)
 
     buffer = io.BytesIO()
     canvas.convert("RGB").save(buffer, format="PNG", optimize=True)

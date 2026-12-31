@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 from ..constants import MIKAN_SITE, RELEASE_TAG_RULES
 from ..http import FetchError, HttpClient, browser_headers
@@ -53,6 +53,20 @@ def release_tags(titles: tuple[str, ...] | list[str], *, limit: int = 5) -> tupl
         if any(needle.lower() in blob for needle in needles)
     ]
     return tuple(hits[: max(1, limit)])
+
+
+def feed_ids(url: str) -> tuple[str, str]:
+    """返回蜜柑番组、发布组号。不要把蜜柑编号当成 Bangumi 条目编号。"""
+    parts = urlsplit(url)
+    if parts.path.lower().rstrip("/") != "/rss/bangumi":
+        return "", ""
+    params = {k.lower(): v[0] for k, v in parse_qs(parts.query).items() if v and v[0].isdigit()}
+    return params.get("bangumiid", ""), params.get("subgroupid", "")
+
+
+def parse_subject_id(html: str) -> int:
+    ids = set(re.findall(r"(?:bgm\.tv|bangumi\.tv|chii\.in)/subject/(\d+)", html, re.I))
+    return int(next(iter(ids))) if len(ids) == 1 else 0
 
 
 def parse_search(html: str) -> int:
@@ -149,23 +163,25 @@ class MikanSource:
     def base(self) -> str:
         return self._base
 
-    async def groups(self, bangumi_id: str | int, *, ttl: float = 1800.0) -> tuple[MikanGroup, ...]:
-        """列出某个番组的字幕组。缓存半小时：字幕组阵容一天都不会变几次。"""
-
+    async def _page(self, bangumi_id: str | int, *, ttl: float = 1800.0) -> str:
         token = str(bangumi_id or "").strip()
         if not token.isdigit():
-            return ()
-        url = f"{self._base}/Home/Bangumi/{token}"
+            return ""
         try:
-            html = await self._http.fetch_text(
-                url,
-                cache_key=f"mikan:groups:{token}",
+            return await self._http.fetch_text(
+                f"{self._base}/Home/Bangumi/{token}",
+                cache_key=f"mikan:groups:{self._base}:{token}",
                 ttl=ttl,
                 headers=browser_headers(f"{self._base}/"),
             )
         except FetchError:
-            return ()
-        return parse_groups(html)
+            return ""
+
+    async def groups(self, bangumi_id: str | int, *, ttl: float = 1800.0) -> tuple[MikanGroup, ...]:
+        return parse_groups(await self._page(bangumi_id, ttl=ttl))
+
+    async def subject_id(self, bangumi_id: str | int) -> int:
+        return parse_subject_id(await self._page(bangumi_id))
 
     async def search_id(self, keyword: str, *, ttl: float = 3600.0) -> int:
         """按关键词搜一个番组 id，供 bangumi-data 没登记 mikan_id 时兜底。"""

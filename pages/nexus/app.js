@@ -19,12 +19,13 @@
 const bridge = window.AstrBotPluginPage;
 
 const VIEWS = [
-  { key: "overview", icon: "overview", label: "概览", tip: "运行状态、活动日志与一键操作" },
-  { key: "config", icon: "config", label: "配置", tip: "分组编辑全部插件配置项" },
+  { key: "group", icon: "cards", label: "群管理", tip: "群内作品、通知、下载选片与投递记录" },
+  { key: "overview", icon: "overview", label: "全局概览", tip: "运行状态、活动日志与一键操作" },
+  { key: "config", icon: "config", label: "全局配置", tip: "分组编辑全部插件配置项" },
   { key: "watch", icon: "heart", label: "追番", tip: "按会话管理追番进度与评分" },
   { key: "subs", icon: "rss", label: "订阅", tip: "RSS 订阅增删、测试与导入导出" },
   { key: "targets", icon: "bell", label: "播报", tip: "每日新番播报目标与手动触发" },
-  { key: "anirss", icon: "sync", label: "同步", tip: "把本地 ani-rss 的订阅与下载进度同步进追番表" },
+  { key: "anirss", icon: "sync", label: "同步", tip: "同步本地 ani-rss 条目，独立记录下载情况" },
   { key: "cards", icon: "cards", label: "卡片", tip: "主题 × 卡片类型的真实渲染预览" },
   { key: "sources", icon: "source", label: "数据源", tip: "八个上游数据源的健康体检" },
   { key: "commands", icon: "commands", label: "指令", tip: "全部聊天指令速查表" },
@@ -32,7 +33,7 @@ const VIEWS = [
 ];
 
 const VIEW_KEYS = VIEWS.map((item) => item.key);
-const DEFAULT_VIEW = "overview";
+const DEFAULT_VIEW = "group";
 // 除指令表（自带 sticky 表头、需要面板内滚动）外，其余视图都由外层滚动。
 const SCROLL_VIEWS = new Set(VIEW_KEYS.filter((key) => key !== "commands"));
 const PREF_SAVE_DELAY = 420;
@@ -47,6 +48,9 @@ const KIND_LABEL = {
   search: "搜索结果卡",
   watchlist: "追番清单卡",
   notice: "更新通知卡",
+  picker: "订阅选源",
+  today: "今日追番表",
+  weekly: "个人周报",
 };
 const RENDERER_LABEL = {
   auto: "自动（推荐）",
@@ -71,6 +75,7 @@ const state = {
   config: null,
   configDraft: new Map(),
   sessions: [],
+  group: null,
   umo: "",
   watch: { items: [], total: 0, status: "" },
   subs: { items: [], total: 0, enabled: 0 },
@@ -142,6 +147,8 @@ function relative(epoch) {
 function shortUmo(umo) {
   const text = String(umo || "");
   if (!text) return "（未指定）";
+  const row = state.sessions.find(row => row.umo === text);
+  if (row?.label) return row.label;
   const parts = text.split(":");
   if (parts.length < 3) return text;
   const tail = parts.slice(2).join(":");
@@ -203,7 +210,7 @@ function ask(question, { title = "确认一下", yes = "确定", no = "取消", 
   const btnNo = host && $("#askbox-no", host);
   // 骨架缺失（理论上不会）时宁可放行：按钮本身已经是一次明确的点击意图，
   // 静默吞掉操作比少一次确认更难排查。
-  if (!host || !card || !btnYes || !btnNo) return Promise.resolve(true);
+  if (!host || !card || !btnYes || !btnNo) return Promise.resolve(false);
   // 同一时刻只允许一个确认框，重复触发直接当作放弃，避免 resolve 悬空。
   if (!host.hidden) return Promise.resolve(false);
 
@@ -256,12 +263,19 @@ function ask(question, { title = "确认一下", yes = "确定", no = "取消", 
   });
 }
 
+class ScopeChanged extends Error {}
 async function apiGet(endpoint, params) {
-  return bridge.apiGet(endpoint, params);
+  const rev = scopeRevision;
+  const data = await bridge.apiGet(endpoint, params);
+  if (rev !== scopeRevision && ["group","subs","watchlist","search","subs/sources","excludes","export","sessions","anirss"].includes(endpoint)) throw new ScopeChanged();
+  return data;
 }
 
 async function apiPost(endpoint, body) {
-  return bridge.apiPost(endpoint, body);
+  const rev = scopeRevision;
+  const data = await bridge.apiPost(endpoint, body);
+  if (rev !== scopeRevision && (body?.umo || body?.targets)) throw new ScopeChanged();
+  return data;
 }
 
 /** 给按钮加转圈 + 禁用，无论成功失败都还原，顺手把异常转成 toast。 */
@@ -273,7 +287,7 @@ async function withBusy(node, action) {
   try {
     return await action();
   } catch (error) {
-    toast(errText(error), "err", 6000);
+    if (!(error instanceof ScopeChanged)) toast(errText(error), "err", 6000);
     return null;
   } finally {
     if (node) {
@@ -410,8 +424,8 @@ async function loadPrefs() {
 /* 标签栏与路由 */
 
 function tabCount(key) {
-  const store = state.overview?.store;
-  if (key === "watch") return store?.watchlist || 0;
+  const store = activeSession();
+  if (key === "watch") return store?.watch || 0;
   if (key === "subs") return store?.subscriptions || 0;
   if (key === "commands") return state.meta?.counts?.commands || 0;
   return 0;
@@ -473,7 +487,7 @@ async function loadView(view, { force = false } = {}) {
   try {
     await loader();
   } catch (error) {
-    toast(errText(error), "err", 6000);
+    if (!(error instanceof ScopeChanged)) toast(errText(error), "err", 6000);
   }
   if (state.view === view) render(view);
 }
@@ -486,6 +500,7 @@ async function loadView(view, { force = false } = {}) {
  */
 function render(view = state.view) {
   const key = VIEW_KEYS.includes(view) ? view : DEFAULT_VIEW;
+  if (key !== state.view) return;
   $$(".view").forEach((section) => {
     const own = section.dataset.view === key;
     section.hidden = !own;
@@ -493,9 +508,11 @@ function render(view = state.view) {
     section.classList.toggle("is-fill", own && !SCROLL_VIEWS.has(key));
   });
   const host = $(`.view[data-view="${key}"]`);
-  if (!host) return;
+  if (!host || key!==state.view) return;
   const renderer = RENDERERS[key];
   host.innerHTML = typeof renderer === "function" ? renderer() : "";
+  if (key === "group") filterWorks();
+  if (key === "config") filterConfig();
   paintTabs();
   paintStatus();
   void loadView(key);
@@ -622,7 +639,7 @@ function selectHtml(name, options, current, { act = "select", arg = "" } = {}) {
     )
     .join("");
   return (
-    `<span class="select-wrap"><select data-act="${attr(act)}" data-name="${attr(name)}"` +
+    `<span class="select-wrap"><select aria-label="${attr(name)}" data-act="${attr(act)}" data-name="${attr(name)}"` +
     (arg ? ` data-arg="${attr(arg)}"` : "") +
     `>${body}</select></span>`
   );
@@ -668,19 +685,24 @@ async function loadLogs() {
  * 会话 ID（unified_msg_origin）不可能让人手打，所以只提供下拉选择；
  * 没选过就默认落在最活跃的那个会话上。
  */
-async function ensureSessions({ force = false } = {}) {
+async function ensureSessions({ force = false, refresh = false } = {}) {
   if (!force && state.sessions.length) return;
-  const payload = await apiGet("sessions");
+  const payload = await apiGet("sessions", { refresh: refresh ? "1" : "0" });
   state.sessions = Array.isArray(payload?.items) ? payload.items : [];
   const known = state.sessions.some((row) => row.umo === state.umo);
-  if (!known) state.umo = state.sessions.length ? state.sessions[0].umo : "";
+  if (!known) clearScopedState(state.sessions[0]?.umo || "");
+  paintSession();
 }
 
 async function loadWatch() {
-  state.watch = await apiGet("watchlist", { umo: state.umo, status: state.watch.status || "" });
+  if (!state.umo) return;
+  const status=state.watch.status || "";
+  const payload=await apiGet("watchlist", { umo: state.umo, status });
+  if (status===(state.watch.status||"")) state.watch = {...payload,status};
 }
 
 async function loadSubs() {
+  if (!state.umo) return;
   state.subs = await apiGet("subs", { umo: state.umo });
 }
 
@@ -691,7 +713,7 @@ async function loadSubs() {
  * 「现在通不通」，而不是上次打开时的结论 —— 用户来这一页多半就是因为怀疑它没通。
  */
 async function loadAnirss() {
-  state.anirss = await apiGet("anirss");
+  state.anirss = await apiGet("anirss",{umo:state.umo});
   state.anirssDraft = (state.anirss?.targets || []).join("\n");
 }
 
@@ -705,6 +727,7 @@ async function loadAnirss() {
  * 是两层叠加的，不显示出来用户会把「我没勾却被过滤了」当成 bug。
  */
 async function loadExcludes() {
+  if (!state.umo) return;
   const payload = await apiGet("excludes", { umo: state.umo || "" });
   const presets = Array.isArray(payload?.presets) ? payload.presets : [];
   const names = new Set(presets.map((row) => row.name));
@@ -723,6 +746,7 @@ async function loadExcludes() {
 }
 
 const LOADERS = {
+  group: loadGroup,
   overview: async () => {
     await Promise.all([loadOverview(), loadLogs()]);
   },
@@ -760,6 +784,308 @@ const LOADERS = {
 /* --- 视图：概览 ----------------------------------------------------------- */
 
 const RENDERERS = {};
+
+// 每个操作都绑定打开页面时选中的 UMO。切换后忽略上一群返回的数据。
+let scopeRevision = 0;
+let groupPage = "works";
+let groupPatch = {};
+let verification = [];
+let workFilter = "";
+let importStrategy = "skip";
+let configFilter = "";
+const groupSections = [["works", "作品总览"], ["alerts", "提醒设置"], ["downloads", "下载选片"], ["log", "投递记录"]];
+const webhookModes = [
+  ["inherit", "遵循全局固定名单"], ["off", "关闭本群推送"], ["all", "全部作品"],
+  ["watching", "仅本群在看"], ["selected", "仅指定作品"],
+];
+const stages = { airing:"放送", rss_update:"资源发布", download_complete:"下载", rename_complete:"入库", anirss:"下载器" };
+const channelNames = { watch:"追番", rss:"订阅", webhook:"下载", today:"今日表", daily:"日历", digest:"汇总", anirss:"同步", sequel:"续季" };
+function requiredUmo() {
+  if (!state.umo) throw new Error("请先选择群聊");
+  return state.umo;
+}
+function activeSession() {
+  return state.sessions.find(row => row.umo === state.umo);
+}
+function paintSession() {
+  const host = $("#scope-switch");
+  if (host) host.innerHTML = sessionPicker();
+}
+function clearScopedState(next) {
+  scopeRevision++;
+  state.umo = next;
+  state.group = null;
+  state.anirss = null;
+  state.watch = { items: [], total: 0, status: "" };
+  state.subs = { items: [], total: 0, enabled: 0 };
+  state.subDraft = { value: "", name: "" };
+  state.search = { keyword: "", items: [], busy: false };
+  state.anirssImportDraft = "";
+  state.importText = "";
+  watchSuggest = { title: "", items: [] };
+  watchEditing = "";
+  subSources = { name: "", items: [] };
+  subMessage = "";
+  exportText = "";
+  excludeDraft = { presets: [], picked: [], custom: "", shared: [], dedup: true, prefer: [], window: 0, saved: "" };
+  groupPatch = {};
+  verification = [];
+  workFilter = "";
+  importStrategy = "skip";
+  for (const name of ["watch","subs","group","anirss"]) {
+    VIEW_LOADED.delete(name);
+    const host = $(`.view[data-view="${name}"]`);
+    if (host) host.replaceChildren();
+  }
+}
+async function loadGroup() {
+  await ensureSessions();
+  if (state.umo) state.group = await apiGet("group", { umo:state.umo });
+}
+function groupValue(key) {
+  return groupPatch[key] ?? state.group.settings[key] ?? "";
+}
+function rememberGroup(key, value) {
+  if (JSON.stringify(value) === JSON.stringify(state.group.settings[key] ?? "")) delete groupPatch[key];
+  else groupPatch[key] = value;
+  const count = Object.keys(groupPatch).length;
+  const save = $('[data-act="group-save"]');
+  if (save) {
+    save.disabled = !count;
+    $("span", save).textContent = count ? `保存本群 · ${count}` : "已保存";
+  }
+  const reset = $('[data-act="group-reset"]');
+  if (reset) reset.disabled = !count;
+}
+function groupToggle(key, label) {
+  return switchHtml(label, groupValue(key) === "1", {act:"group-field", arg:key});
+}
+function groupInput(key,label,type="time",hint="") {
+  return `<label class="field"><span class="field-label">${esc(label)}</span>` +
+    `<input type="${type}" data-act="group-field" data-arg="${attr(key)}" value="${attr(groupValue(key))}" placeholder="${attr(hint)}" maxlength="80"/></label>`;
+}
+function groupSelect(key,label,options) {
+  return `<label class="field"><span class="field-label">${esc(label)}</span>` +
+    selectHtml(label,options,groupValue(key),{act:"group-field",arg:key}) + `</label>`;
+}
+function groupAlerts(g) {
+  return `<div class="deck wide">` + panel({
+    title:"放送与日程", eyebrow:"On air", desc:"全部时间按北京时间计算。每天只列本群「在看」且当天有正片更新的番剧，空表不推送。",
+    body:groupToggle("watch_updates","正片更新时提醒") +
+      `<div class="line-pair">${groupToggle("today_enabled","每日推送今日追番表")}${groupInput("today_time","今日表推送时间")}</div>` +
+      note("今日追番表与全站新番日历分开设置。群内可用 /今日追番表 随时查看。") +
+      kv([["全站日历固定名单",g.calendar ? "包含本群" : "未包含本群"],["个人周报已开启",num(g.personal_reports)+" 人"]]),
+  }) + panel({
+    title:"消息节奏", eyebrow:"Delivery", desc:"影响本群放送、资源、下载消息。个人周报与每日表各自按时发送。",
+    body:groupSelect("notify_mode","本群默认提醒",Object.entries(g.modes)) +
+      groupInput("evening_time","晚间汇总时间") +
+      `<div class="line-pair">${groupInput("quiet_start","免打扰开始")}${groupInput("quiet_end","免打扰结束")}</div>` +
+      note("免打扰可以跨午夜，结束时合并发送。清空两项即可关闭。可在作品总览逐部调整提醒。"),
+  }) + panel({
+    title:"群名与卡片", eyebrow:"Appearance", desc:"群别名仅在插件中显示。留空使用平台返回的群名。",
+    body:groupInput("group_alias","群别名","text","跟随群名") +
+      groupSelect("card_theme","卡片主题",[["","跟随全局"],...state.themes.map(t=>[t.key,t.name])]) +
+      groupSelect("card_renderer","渲染方式",[["","跟随全局"],...Object.entries(RENDERER_LABEL)]) +
+      kv([["平台实例",activeSession()?.platform || state.umo.split(":")[0]],["订阅实际投递至",shortUmo(g.target)]]),
+  }) + `</div>`;
+}
+function selectedWorkKey(row) {
+  return row.id ? "#" + row.id : "@" + row.title;
+}
+function groupDownloads(g) {
+  const mode = groupValue("webhook_mode");
+  const selected = groupValue("webhook_selection") || [];
+  const available = new Map();
+  for (const item of [...selected, ...g.items]) available.set(selectedWorkKey(item),item);
+  const list = [...available.values()].map(row => {
+    const key = selectedWorkKey(row);
+    return `<label class="pick-work"><input type="checkbox" data-act="download-pick" data-arg="${attr(key)}" ` +
+      `data-sid="${attr(row.id)}" data-title="${attr(row.title)}"${selected.some(x=>selectedWorkKey(x)===key)?" checked":""}/>` +
+      `<span>${esc(row.title || "Bangumi 条目")}</span><small>${row.id ? "#"+esc(row.id) : "按番名"}</small></label>`;
+  }).join("");
+  const status = g.webhook_enabled ? "全局接入已开启" : "全局接入已关闭，请在全局配置开启 Webhook";
+  return `<div class="deck wide">` + panel({
+    title:"本群的下载通知", eyebrow:"Webhook", desc:"下载完成、入库等回调按这里的范围推送。调整范围不会添加追番或 RSS。",
+    body:groupSelect("webhook_mode","推送哪些作品",webhookModes) +
+      note(status, g.webhook_enabled ? "" : "warn") +
+      (mode === "watching" && !g.watchers_enabled ? note("全局「追番表联动」已关闭，请开启联动或使用「仅指定作品」。","warn") : "") +
+      kv([["全局固定名单",g.fixed ? "已包含本群":"未包含本群"],["默认提醒",g.modes[groupValue("notify_mode")]],["已选作品",selected.length+" 部"]]) +
+      note("回调带有 Bangumi 编号时优先比对编号。无编号时按完整番名核对，分季请单独选择。"),
+  }) + panel({
+    title:"指定作品", eyebrow:"Selection", desc:"勾选后自动切到「仅指定作品」。可以添加没有追番或订阅的作品。",
+    body:`<div class="row"><input class="grow" type="text" id="work-key" aria-label="要添加的作品" data-enter="download-add" placeholder="Bangumi 编号、编号 番名、完整番名"/>` +
+      btn("添加",{act:"download-add",sm:true,glyph:"plus"}) + `</div>` +
+      `<div class="pick-list">${list || note("在上方输入编号或番名添加第一部作品。")}</div>`,
+  }) + `</div>`;
+}
+function groupHistory(g) {
+  const lines = g.history.map(row => {
+    const problem = ["retry","review"].includes(row.state);
+    return `<div class="list-row"><div class="list-main"><div class="list-title">` +
+      badge(channelNames[row.channel] || row.channel) + `<strong>${esc(row.title)}</strong>` +
+      `</div><span class="list-sub">${esc([clock(row.created), "发往 "+shortUmo(row.target),row.reason, row.attempts ? "已尝试 "+row.attempts+" 次" : ""].filter(Boolean).join(" · "))}</span></div>` +
+      `<div class="list-actions">` + badge(g.states[row.state] || row.state,problem?"warn":row.state==="accepted"?"ok":"") +
+      (problem && row.target === state.umo ? btn("核对后重试",{act:"group-retry",arg:String(row.id),sm:true}) : "") + `</div></div>`;
+  }).join("");
+  return panel({title:"最近投递",desc:"按目标群记录。平台已接受表示发送接口返回成功，无法确认群成员是否已读。超时请先检查群消息。",body:`<div class="list">${lines || emptyState("还没有投递记录")}</div>`});
+}
+function bindControl(category,id,sid) {
+  const token = category+"-"+id;
+  return `<div class="rebind"><span>${category==="watch"?"追番":"订阅"} #${id}</span>`+
+    `<input aria-label="新的 Bangumi 编号" type="number" min="1" step="1" id="bind-${token}" value="${attr(sid||"")}" placeholder="Bangumi ID"/>`+
+    btn("改绑预览",{act:"group-preview",arg:token,sm:true})+`</div>`;
+}
+function workRow(item,idx,g) {
+  const w = item.watch;
+  const stageBadges = Object.entries(item.stages).map(([k,v])=>badge(
+    (stages[k] || v.label) + (v.peak ? ` 第 ${v.peak} 集` : "") + (v.missing.length ? ` · 缺记录 ${v.missing.join("、")}` : ""),v.missing.length ? "warn":""
+  )).join("");
+  const subBadges = item.subscriptions.map(s=>badge((s.enabled?"订阅":"已暂停") + " · " +
+    (s.mikan ? (s.group ? "固定组 #"+s.group : "蜜柑全源") : "自定义"), s.enabled?"accent":"")).join("");
+  const cover = /^https?:\/\//.test(w?.cover||"") ? `<img class="work-poster" src="${attr(w.cover)}" loading="lazy" alt=""/>` :
+    `<div class="work-poster placeholder">${icon(w?"heart":"rss","lg")}</div>`;
+  const title = item.id ? `<a href="https://bgm.tv/subject/${Number(item.id)}" target="_blank" rel="noopener noreferrer">#${esc(item.id)}</a>` : "";
+  return `<article class="work-entry" data-filter="${attr([item.title,item.id,...item.subscriptions.map(s=>s.name)].join(" ").toLowerCase())}">`+
+    `<div class="work-summary">${cover}<div class="work-body"><h3>${esc(item.title)} ${title}</h3><div class="work-tags">`+
+    (w?badge(`${w.label} · 群进度 ${w.progress}/${w.total||"?"}`,"ok"):"")+subBadges+stageBadges+
+    (groupValue("mode:"+item.id)?badge(g.modes[groupValue("mode:"+item.id)],"accent"):"") +
+    `</div>`+item.issues.map(x=>note(x,"warn")).join("")+`</div></div>` +
+    `<details class="work-detail"><summary>管理</summary><div class="work-fields">`+
+    (item.id ? groupSelect("mode:"+item.id,"这部番的提醒",[["","跟随本群"],...Object.entries(g.modes)]) : "") +
+    (w ? bindControl("watch",w.id,item.id) : "") +
+    item.subscriptions.map(s=>`<div class="sub-detail"><strong>${esc(s.name)}</strong>`+
+      bindControl("sub",s.id,item.id)+(s.mikan?btn("切换字幕组 / 压制组",{act:"group-sources",sm:true,arg:String(s.id)}):"")+`</div>`).join("")+
+    btn("查看逐集记录",{act:"group-facts",arg:String(idx),sm:true,glyph:"commands"})+
+    `<div id="facts-${idx}"></div></div></details></article>`;
+}
+function groupWorks(g) {
+  const pending = g.history.filter(row=>["review","retry"].includes(row.state)).length;
+  const issues = g.items.filter(item=>item.issues.length).length;
+  const mode = webhookModes.find(([k])=>k===groupValue("webhook_mode"))?.[1] || "";
+  const overview = `<div class="scope-metrics">`+
+    [["watch","heart","群追番",g.items.filter(item=>item.watch).length+" 部"],["subs","rss","RSS 订阅",g.items.reduce((n,i)=>n+i.subscriptions.length,0)+" 条"],
+     ["alerts","bell","今日追番表",groupValue("today_enabled")==="1"?groupValue("today_time"):"未开启"],
+     ["downloads","download","下载通知",mode]].map(([key,glyph,title,value])=>
+       `<button type="button" data-act="group-jump" data-arg="${key}">${icon(glyph)}<span>${title}<strong>${esc(value)}</strong></span></button>`).join("")+`</div>`;
+  const checks = verification.map(r=>`<div class="list-row"><div class="list-main"><strong>${esc(r.name)}</strong>`+
+    `<span class="list-sub">当前 #${esc(r.subject_id||"无")} · 蜜柑 ${esc(r.mikan||"—")} 指向 ${esc(r.external ? "#"+r.external : "未知")}</span></div>`+
+    badge(r.result,r.result==="一致"?"ok":"warn")+
+    (r.external && r.subject_id!==r.external ? btn("改绑预览",{act:"verify-preview",arg:String(r.id),sm:true}):"")+`</div>`).join("");
+  const changes = g.changes.map(row=>`<div class="list-row"><div class="list-main">${row.category==="watch"?"追番":"订阅"} #${row.row_id} · ${clock(row.at)}</div>`+
+      btn("撤销",{act:"group-undo",arg:String(row.id),sm:true})+`</div>`).join("");
+  return overview + (pending ? note(`最近有 ${pending} 条投递需要核对或等待重试，可在「投递记录」查看。`,"warn"):"") +
+    (checks?panel({title:"蜜柑关联核验",desc:"仅供核对，改绑前请确认季度和类型。",body:checks,actions:btn("收起",{act:"verify-close",sm:true})}):"")+
+    panel({title:"本群作品",desc:`共 ${g.items.length} 部 · ${issues} 部需核对。按 Bangumi 编号合并展示，各项通知独立管理。`,
+      actions:`<input aria-label="筛选作品" type="search" placeholder="搜索番名或编号" value="${attr(workFilter)}" data-live="find-work"/>`+
+        btn("核验蜜柑",{act:"group-verify",sm:true,glyph:"stethoscope"}),
+      body:`<div class="work-list">${g.items.map((item,idx)=>workRow(item,idx,g)).join("") || emptyState("还没有作品","在追番页搜索，或到订阅页添加一个源。",btn("添加追番",{act:"group-jump",arg:"watch",sm:true}))}</div><p class="no-matches" hidden>没有匹配的作品</p>`})+
+    (changes ? `<details class="change-log"><summary>可撤销的修改 · ${g.changes.length}</summary>${changes}</details>` : "");
+}
+function filterWorks() {
+  const entries = $$(".work-entry");
+  for (const el of entries) el.hidden = !el.dataset.filter.includes(workFilter.toLowerCase().trim());
+  const empty = $(".no-matches");
+  if (empty) empty.hidden = !entries.length || entries.some(el=>!el.hidden);
+}
+RENDERERS.group = () => {
+  const g = state.group;
+  if (!state.umo) return viewbar("群管理","选择已有群或从聊天中添加追番",btn("刷新群名",{act:"group-names",sm:true}))+noSessionHint("/追番 <番名>");
+  if (!g || g.umo !== state.umo) return viewbar(shortUmo(state.umo),"正在读取本群作品和提醒设置…")+skeletonDeck(4);
+  const count = Object.keys(groupPatch).length;
+  const actions = btn("刷新群名",{act:"group-names",glyph:"refresh",sm:true,kind:"ghost"}) +
+    btn("还原",{act:"group-reset",sm:true,disabled:!count}) +
+    btn(count?`保存本群 · ${count}`:"已保存",{act:"group-save",sm:true,kind:"primary",glyph:"save",disabled:!count});
+  const body = {works:groupWorks,alerts:groupAlerts,downloads:groupDownloads,log:groupHistory}[groupPage];
+  return viewbar(shortUmo(state.umo),`平台实例 ${activeSession()?.platform || state.umo.split(":")[0]} · 只修改当前群`,actions)+
+    `<div class="scope-nav">${segmented(groupSections,groupPage,"group-section")}</div><div class="group-content">${body(g)}</div>`;
+};
+
+async function reloadScope({names=false}={}) {
+  verification = [];
+  VIEW_LOADED.delete("watch");
+  VIEW_LOADED.delete("subs");
+  VIEW_LOADED.delete("group");
+  await ensureSessions({force:true,refresh:names});
+  if (state.view === "group") await loadView("group",{force:true});
+  else render();
+}
+async function groupOp(op, params={}) {
+  return apiPost("group",{umo:requiredUmo(),op,...params});
+}
+async function previewBind(category,id,subject_id) {
+  if (!Number.isInteger(subject_id) || subject_id<=0) throw new Error("请填写有效的 Bangumi 编号");
+  const fields = {category,id,subject_id};
+  const preview = await groupOp("preview",fields);
+  const summary = [preview.type,preview.year,preview.total ? preview.total+" 集" : ""].filter(Boolean).join(" · ");
+  const lines = [
+    shortUmo(state.umo)+" 的"+(category==="sub"?"订阅":"追番")+" #"+id,
+    `原关联　${preview.title}  #${preview.before.subject_id || "无"}`,
+    `新关联　${preview.name}  #${preview.after.subject_id}`,
+    summary, category==="watch" ? `保留群进度 ${preview.progress}、评分和备注。` : "订阅地址和选组保持不变。",
+  ];
+  if (!await ask(lines.join("\n"),{title:"核对作品与季度",yes:"确认改绑",kind:"primary"})) return;
+  await groupOp("rebind",{...fields,token:preview.token});
+  toast("已更改关联，可在作品总览底部撤销","ok");
+  await reloadScope();
+}
+async function openSources(item) {
+  if (!item?.mikan_id) throw new Error("仅支持切换同一部蜜柑番剧的订阅组");
+  const payload = await apiGet("subs/sources",{name:item.name,mid:item.mikan_id});
+  subSources = {name:item.name,id:item.id,mid:item.mikan_id,url:item.url,items:payload.items || []};
+  if (state.view!=="subs") go("subs");
+  else render();
+  $('.view[data-view="subs"]').scrollTop = 0;
+}
+async function offerSources(name) {
+  const added = state.subs.items.find(row => row.name===name);
+  if (added?.mikan_id && !added.group_id) await openSources(added);
+}
+function changeSelection(values) {
+  if (values.length) rememberGroup("webhook_mode","selected");
+  rememberGroup("webhook_selection",values);
+  render();
+}
+function scopeConfirmation(action) {
+  return {title:action+"？",body:"本次只作用于 "+shortUmo(state.umo)+"。请确认目标群和操作。",yes:action,kind:"primary"};
+}
+const openConfig = new Set();
+function filterConfig() {
+  let matches=0;
+  const query=configFilter.trim().toLowerCase();
+  for (const el of $$(".config-section")) {
+    const fields=$$(".field",el);
+    for (const field of fields) {
+      field.hidden=!!query && !field.dataset.search.includes(query) && !el.dataset.title.toLowerCase().includes(query);
+      if (!field.hidden) matches++;
+    }
+    el.hidden=fields.every(field=>field.hidden);
+    el.open=query ? !el.hidden : openConfig.has(el.dataset.key);
+  }
+  const empty=$("#config-empty");
+  if (empty) empty.hidden=!!matches;
+}
+function providerValues(key) {
+  const value=fieldValue({key});
+  return Array.isArray(value) ? value : value ? [value] : [];
+}
+function providerList(field,disabled) {
+  const selected=providerValues(field.key);
+  const available=(state.meta.providers || []).filter(name=>!selected.includes(name));
+  return `<div class="provider-order">`+selected.map((name,index)=>
+    `<div class="row"><span class="mono grow">${index+1}　${esc(name)}</span>`+
+    btn("上移",{sm:true,act:"provider-move",arg:`${field.key}:${index}:-1`,disabled:disabled||!index})+
+    btn("下移",{sm:true,act:"provider-move",arg:`${field.key}:${index}:1`,disabled:disabled||index===selected.length-1})+
+    btn("移除",{sm:true,act:"provider-remove",arg:`${field.key}:${index}`,disabled})+`</div>`).join("")+
+    (!disabled && available.length?selectHtml(field.label,[["","添加回退供应商…"],...available.map(x=>[x,x])],"",{act:"provider-add",arg:field.key}):"")+
+    (!selected.length ? note("当前跟随会话的供应商。"):"")+
+    (!disabled && !available.length ? `<div class="row"><input placeholder="输入供应商 ID" aria-label="供应商 ID" data-enter="provider-custom" data-arg="${attr(field.key)}" id="prov-${attr(field.key)}" class="grow" type="text"/>`+
+      btn("添加",{act:"provider-custom",arg:field.key,sm:true})+`</div>`:"") +`</div>`;
+}
+function changeProviders(key,values) {
+  state.configDraft.set(key,[...new Set(values.filter(Boolean))]);
+  render();
+}
+
 
 RENDERERS.overview = () => {
   const overview = state.overview;
@@ -906,7 +1232,7 @@ RENDERERS.overview = () => {
           "追番表维护",
           (webhook.auto_watch ? "首推自动加入" : "只认已有条目") +
             " · " +
-            (webhook.auto_progress ? "自动回填进度" : "进度手动"),
+            "单独记录下载",
         ],
         ["最近一次", webhook.last_at ? relative(webhook.last_at) + "（" + (webhook.last_kind || "未知事件") + "）" : "从未"],
         [
@@ -920,13 +1246,13 @@ RENDERERS.overview = () => {
           "卡片发给谁",
           (webhook.targets || []).length
             ? (webhook.targets || []).map(shortUmo).join("、") +
-              (webhook.targets_own ? "（Webhook 专用）" : "（沿用播报目标）")
-            : "没有目标，收到也发不出去",
+              "（固定名单，按群筛选）"
+            : "无固定名单，按各群选片设置",
         ],
         ["人格转述", conf.persona_reply_enabled ? "已开启" : "已关闭"],
       ]) +
       (webhook.enabled && !webhook.token_set
-        ? note("Webhook 已开启但没有设置令牌。若同时开了独立监听端口，插件会拒绝启动监听——请先在「配置 · Webhook 接入」里填一个足够长的随机串。", "danger")
+        ? note("Webhook 已开启但没有设置令牌。若同时开了独立监听端口，插件会拒绝启动监听——请先在「全局配置 · 下载与入库通知」里填一个足够长的随机串。", "danger")
         : "") +
       (listener.deferred
         ? note("有 " + num(listener.deferred) + " 条事件因为人格转述或封面渲染偏慢，先回了 202「已受理」，卡片随后在后台补发——这是正常行为，不是失败，ani-rss 不会重推。")
@@ -1056,10 +1382,11 @@ function configField(field) {
   const disabled = state.config?.writable === false;
   const dirty = state.configDraft.has(field.key);
   const raw = fieldValue(field);
-  const bind = ` data-bind="${attr(field.key)}" data-kind="${attr(field.type)}"${disabled ? " disabled" : ""}`;
+  const bind = ` aria-label="${attr(field.label)}" data-bind="${attr(field.key)}" data-kind="${attr(field.type)}"${disabled ? " disabled" : ""}`;
   let control = "";
-
-  if (field.type === "bool") {
+  if (field.special === "select_providers") {
+    control = providerList(field,disabled);
+  } else if (field.type === "bool") {
     control =
       `<label class="switch"><input type="checkbox"${raw ? " checked" : ""}${bind}/>` +
       `<span class="switch-track"></span><span class="switch-text">${raw ? "已开启" : "已关闭"}</span></label>`;
@@ -1083,7 +1410,7 @@ function configField(field) {
   } else if (field.secret) {
     // 敏感字段后端不回显明文，这里保持空值 + 提示：留空即「不修改」。
     const isSet = !!state.config?.secrets?.[field.key] || !!raw;
-    control = `<input type="password" autocomplete="new-password" value="" placeholder="${attr(isSet ? "已设置，留空则不修改" : "尚未设置")}"${bind}/>`;
+    control = `<input type="password" autocomplete="new-password" value="${attr(dirty ? raw : "")}" placeholder="${attr(isSet ? "已设置，留空则不修改" : "尚未设置")}"${bind}/>`;
   } else {
     control = `<input type="text" value="${attr(raw ?? "")}"${bind}/>`;
   }
@@ -1095,7 +1422,7 @@ function configField(field) {
   const hint = [field.hint, defaultHint].filter(Boolean).join(" · ");
 
   return (
-    `<div class="field">` +
+    `<div class="field" data-search="${attr([field.key,field.label,field.hint].join(' ').toLowerCase())}">` +
     `<span class="field-label">${esc(field.label)}${dirty ? badge("已修改", "accent") : ""}` +
     `<code class="mono" style="margin-inline-start:auto;color:var(--faint);font-size:10px">${esc(field.key)}</code></span>` +
     control +
@@ -1129,16 +1456,13 @@ RENDERERS.config = () => {
     btn("保存", { act: "config-save", glyph: "save", kind: "primary", sm: true, disabled: !dirty || config.writable === false }) +
     btn("放弃改动", { act: "config-reset", glyph: "close", kind: "ghost", sm: true, disabled: !dirty });
 
-  const panels = (config.groups || [])
-    .map((group) =>
-      panel({
-        eyebrow: group.key,
-        title: group.title,
-        actions: icon(GROUP_ICON[group.key] || "config", "lg"),
-        body: (group.fields || []).map(configField).join(""),
-      }),
-    )
-    .join("");
+  const panels = (config.groups || []).map(group =>
+    `<details class="panel config-section" data-title="${attr(group.title)}" data-key="${attr(group.key)}">`+
+    `<summary>${icon(GROUP_ICON[group.key]||"config")}<strong>${esc(group.title)}</strong>`+
+    badge(group.fields.length+" 项")+
+    (group.fields.some(f=>state.configDraft.has(f.key)) ? badge("未保存","accent") : "")+
+    `</summary><div class="panel-body">${group.fields.map(configField).join("")}</div></details>`
+  ).join("");
 
   const warning =
     config.writable === false
@@ -1146,9 +1470,10 @@ RENDERERS.config = () => {
       : "";
 
   return (
-    viewbar("配置", "共 " + (config.groups || []).reduce((sum, g) => sum + (g.fields || []).length, 0) + " 项，改完记得点保存", actions) +
+    viewbar("全局配置", "共 " + (config.groups || []).reduce((sum, g) => sum + (g.fields || []).length, 0) + " 项，改完记得点保存", actions) +
     (warning ? `<div style="margin-bottom:var(--gap)">${warning}</div>` : "") +
-    `<div class="deck auto">${panels}</div>`
+    `<input aria-label="查找全局设置" class="search-config" type="search" value="${attr(configFilter)}" data-live="config-search" placeholder="搜索设置名称、说明或字段名"/>` +
+    `<div class="config-deck">${panels}</div><p id="config-empty" hidden>没有对应的设置项</p>`
   );
 };
 
@@ -1197,9 +1522,9 @@ function sessionPicker() {
   if (!state.sessions.length) return badge("还没有任何会话记录");
   const options = state.sessions.map((row) => [
     row.umo,
-    shortUmo(row.umo) + " · 追番 " + (row.watch || 0) + " / 订阅 " + (row.subscriptions || 0),
+    shortUmo(row.umo) + " · " + row.platform + " · 追番 " + (row.watch || 0) + " / 订阅 " + (row.subscriptions || 0),
   ]);
-  return selectHtml("umo", options, state.umo, { act: "pick-umo" });
+  return selectHtml("选择群聊", options, state.umo, { act: "pick-umo" });
 }
 
 /** 空列表没有信息量，真正有用的是告诉用户「怎样才会出现会话」。 */
@@ -1231,7 +1556,7 @@ function watchEditor(item) {
     `<span class="list-sub mono">${esc(item.title)}</span>` +
     `<div class="row tight">` +
     `<span class="field-hint">评分</span>` +
-    `<input type="number" min="0" max="10" step="0.5" style="width:84px" value="${attr(item.score ?? 0)}" data-act="watch-score" data-arg="${attr(id)}" title="0 ~ 10，填 0 表示还没打分" />` +
+    `<input type="number" min="0" max="10" step="0.5" style="width:84px" value="${attr(item.score ?? 0)}" data-act="watch-score" data-arg="${attr(id)}" title="本群参考评分，可手动修改。与个人 Bangumi 评分独立。" />` +
     `<span class="field-hint">总集数</span>` +
     `<input type="number" min="0" step="1" style="width:84px" value="${attr(item.total ?? 0)}" data-act="watch-total" data-arg="${attr(id)}" title="填 0 表示未知；填了才会有进度条" />` +
     `<input type="text" class="grow" placeholder="备注：在哪看、追到哪、想说点什么（最多 200 字）" value="${attr(item.note || "")}" data-act="watch-note" data-arg="${attr(id)}" />` +
@@ -1247,7 +1572,7 @@ function watchRow(item) {
     : `<span class="thumb"></span>`;
   const facts = [
     item.weekday || "",
-    Number(item.score) > 0 ? "我给 " + item.score + " 分" : "",
+    Number(item.score) > 0 ? "参考评分 " + Number(item.score).toFixed(1) + " 分" : "",
     item.note ? "备注：" + item.note : "",
     item.updated_at ? "更新于 " + relative(item.updated_at) : "",
   ]
@@ -1260,12 +1585,13 @@ function watchRow(item) {
     `<div class="list-main">` +
     `<span class="list-title"><span class="text">${esc(item.title)}</span>` +
     badge(item.status_label || item.status, WATCH_TONE[item.status] || "") +
+    (item.total && item.progress>item.total ? badge("进度超出总集数","warn") : "") +
     `</span>` +
     `<span class="list-sub">${esc(item.progress_label || "")}${facts ? " · " + esc(facts) : ""}</span>` +
     `<span class="progress"><i style="width:${percent}%"></i></span>` +
     `</div>` +
     `<div class="list-actions">` +
-    `<input type="number" min="0" step="1" value="${attr(item.progress ?? 0)}" data-act="watch-progress" data-arg="${attr(id)}" title="看到第几集，改完回车或点别处即保存" />` +
+    `<input type="number" min="0" step="1" value="${attr(item.progress ?? 0)}" data-act="watch-progress" data-arg="${attr(id)}" aria-label="群进度" title="当前群的进度，回车或点别处保存。不影响个人记录。" />` +
     selectHtml("status", watchStatusOptions(), item.status, { act: "watch-status-set", arg: id }) +
     iconBtn(watchEditing === id ? "close" : "wand", {
       act: "watch-edit",
@@ -1308,7 +1634,7 @@ function searchResultRow(row) {
     (row.url
       ? `<a class="icon-btn xs" href="${attr(row.url)}" target="_blank" rel="noopener noreferrer" title="在 Bangumi 打开">${icon("link", "sm")}</a>`
       : "") +
-    btn("加入追番", { act: "watch-add", arg: query, glyph: "plus", kind: "primary", sm: true }) +
+    btn("加入追番", { act: "watch-add", arg: String(row.id), glyph: "plus", kind: "primary", sm: true }) +
     `</div></div>`
   );
 }
@@ -1331,7 +1657,7 @@ RENDERERS.watch = () => {
   const listPanel = panel({
     eyebrow: "watchlist",
     title: "追番清单",
-    desc: "集数和状态改完立刻写库，效果与聊天里的 /看到、/弃坑 完全一致。",
+    desc: "本群只在正片更新时收到追番提醒。群进度可用 /群进度 调整，个人用 /看到。",
     actions: segmented([["", "全部"]].concat(watchStatusOptions()), state.watch.status || "", "watch-filter"),
     body: items.length
       ? `<div class="list">${items.map(watchRow).join("")}</div>`
@@ -1383,7 +1709,7 @@ RENDERERS.watch = () => {
     viewbar(
       "追番",
       "共 " + num(state.watch.total || items.length) + " 条记录 · " + shortUmo(state.umo),
-      sessionPicker() + btn("刷新", { act: "reload", glyph: "refresh", sm: true, kind: "ghost" }),
+      btn("刷新", { act: "reload", glyph: "refresh", sm: true, kind: "ghost" }),
     ) +
     (suggestPanel ? `<div class="deck wide" style="margin-bottom:var(--gap)">${suggestPanel}</div>` : "") +
     `<div class="deck wide">${listPanel}${addPanel}</div>`
@@ -1395,6 +1721,7 @@ function subRow(item) {
   const id = String(item.id);
   const facts = [
     item.subject_id ? "bgm " + item.subject_id : "",
+    item.mikan_id ? (item.group_id ? "固定发布组 #" + item.group_id : "全部发布组") : "",
     item.keywords && item.keywords.length ? "必含 " + item.keywords.join(" / ") : "",
     item.excludes && item.excludes.length ? "排除 " + item.excludes.join(" / ") : "",
     item.last_checked ? "上次检查 " + item.last_checked : "",
@@ -1403,7 +1730,7 @@ function subRow(item) {
     .join(" · ");
 
   return (
-    `<div class="list-row${item.enabled ? "" : " is-off"}">` +
+    `<div class="list-row sub-entry${item.enabled ? "" : " is-off"}">` +
     `<div class="list-main">` +
     `<span class="list-title"><span class="text">${esc(item.name)}</span>` +
     (item.enabled ? "" : badge("已暂停", "warn")) +
@@ -1415,6 +1742,7 @@ function subRow(item) {
     (item.error ? `<span class="list-sub">${esc(item.error)}</span>` : "") +
     `</div>` +
     `<div class="list-actions">` +
+    (item.mikan_id ? btn("换源",{act:"sub-switch",arg:id,sm:true}) : "") +
     switchHtml(item.enabled ? "启用" : "暂停", item.enabled, { act: "sub-toggle", arg: id }) +
     iconBtn("stethoscope", { act: "sub-test-row", arg: item.name, title: "立刻抓一次，看这个源通不通", xs: true }) +
     `<a class="icon-btn xs" href="${attr(item.url)}" target="_blank" rel="noopener noreferrer" title="在浏览器里打开这个源">${icon("link", "sm")}</a>` +
@@ -1493,7 +1821,7 @@ function sourcePickRow(item) {
     `<span class="list-sub mono">${esc(item.url)}</span>` +
     `</div>` +
     `<div class="list-actions">` +
-    btn("订阅这个", {
+    btn(subSources.id ? "固定这个组" : "订阅这个", {
       act: "sub-source-pick",
       arg: String(item.index),
       glyph: "rss",
@@ -1507,13 +1835,13 @@ function sourcePickRow(item) {
 
 /** 选源候选面板。没拉过就不占版面，所以返回空串。 */
 function sourcesPanel() {
-  if (!subSources.items.length) return "";
+  if (!subSources.items.length && !subSources.id) return "";
   return panel({
     eyebrow: "pick",
-    title: "挑一个字幕组",
-    desc: "这份候选跟聊天里 /sub 的选源列表完全一致：第 1 项是整部番的合并源（所有组都收），其余每项只收一个组 —— 只订一个组，一集就只推一条。",
-    actions: btn("收起", { act: "sub-sources-clear", kind: "ghost", sm: true }),
-    body: `<div class="list">${subSources.items.map(sourcePickRow).join("")}</div>`,
+    title: "选择字幕组或压制组 · " + subSources.name,
+    desc: "按序号选择一个固定组。新订阅关闭此面板后仍接收全部源，原有订阅保持原设置。",
+    actions: (subSources.id ? btn("接收全部源",{act:"sub-source-pick",arg:"0",sm:true}):"") + btn("收起", { act: "sub-sources-clear", kind: "ghost", sm: true }),
+    body: `<div class="list">${subSources.items.map(sourcePickRow).join("") || note("暂未查询到可选组，稍后可使用换源重新获取。")}</div>`,
     foot: badge(subSources.name + " · " + num(subSources.items.length) + " 个候选"),
   });
 }
@@ -1554,8 +1882,8 @@ function excludePanel() {
       `<span class="field-label">全局层（只读）</span>` +
       (shared.length
         ? `<div class="chips">${shared.map((name) => chip(name, "mono")).join("")}</div>` +
-          `<span class="field-hint">展开成 ${num(sharedWords.length)} 个词，所有会话无条件生效。改它请去「配置 → RSS 与推送 → 全局排除项」。</span>`
-        : note("还没设全局排除项。想让所有会话都少收几种版本，去「配置 → RSS 与推送 → 全局排除项」填一次就够。")) +
+          `<span class="field-hint">展开成 ${num(sharedWords.length)} 个词，所有会话无条件生效。改它请去「全局配置 → 资源订阅 → 全局排除项」。</span>`
+        : note("还没设全局排除项。想让所有会话都少收几种版本，去「全局配置 → 资源订阅 → 全局排除项」填一次就够。")) +
       `</div>` +
       `<div class="field" style="margin-top:var(--gap)">` +
       `<span class="field-label">本会话排除项</span>` +
@@ -1646,7 +1974,7 @@ RENDERERS.subs = () => {
   const backupPanel = panel({
     eyebrow: "backup",
     title: "备份与迁移",
-    desc: "导出的 JSON 同时包含追番清单、订阅和会话偏好。导入是「合并」而不是「覆盖」，同名订阅会被更新。",
+    desc: "导出追番清单、订阅和群偏好。导入前会预览变化，编号冲突的作品自动跳过。",
     body:
       `<div class="row">` +
       btn("导出当前会话", { act: "export-run", glyph: "download", sm: true, kind: "primary" }) +
@@ -1657,9 +1985,10 @@ RENDERERS.subs = () => {
       `<div class="field" style="margin-top:var(--gap)">` +
       `<span class="field-label">导入 JSON</span>` +
       `<textarea rows="5" placeholder="把导出的 JSON 粘到这里" data-live="import-text">${esc(state.importText)}</textarea>` +
-      `<span class="field-hint">留空的话会导入到「当前会话」；JSON 里自带 umo 的记录以自带的为准。</span>` +
+      `<span class="field-hint">导入只写入当前选中的群。跨群备份请先确认来源。</span>` +
       `</div>` +
-      btn("导入到当前会话", { act: "import-run", glyph: "upload", sm: true }),
+      selectHtml("冲突策略",[["skip","跳过已有记录"],["merge","仅补充缺失资料"],["replace","覆盖已有记录"]],importStrategy,{act:"import-mode"}) +
+      btn("预览导入", { act: "import-run", glyph: "upload", sm: true }),
   });
 
   // 这两块按需出现：没列过字幕组、或排除项预设拉不到时都返回空串。
@@ -1670,7 +1999,7 @@ RENDERERS.subs = () => {
     viewbar(
       "订阅",
       "共 " + num(state.subs.total || items.length) + " 条 · " + shortUmo(state.umo),
-      sessionPicker() + btn("刷新", { act: "reload", glyph: "refresh", sm: true, kind: "ghost" }),
+      btn("刷新", { act: "reload", glyph: "refresh", sm: true, kind: "ghost" }),
     ) +
     (pickPanel ? `<div class="deck wide" style="margin-bottom:var(--gap)">${pickPanel}</div>` : "") +
     `<div class="deck wide">${listPanel}${addPanel}${filterPanel}${backupPanel}</div>`
@@ -1803,10 +2132,10 @@ RENDERERS.targets = () => {
     body:
       (webhook.own
         ? ""
-        : note("这条链还没有自己的名单，正沿用上面的固定播报目标。想让下载通知单独进某个群，在这里填上就行。", "warn")) +
+        : note("没有全局固定名单。请在「群管理 › 下载选片」逐群指定接收范围。", "warn")) +
       `<div class="field">` +
       `<textarea rows="5" placeholder="aiocqhttp:GroupMessage:123456789" data-live="webhook-targets-draft">${esc(webhookDraft)}</textarea>` +
-      `<span class="field-hint">每行一个会话 ID，格式和上面一样。留空 = 沿用播报目标，不是「谁都不发」。</span>` +
+      `<span class="field-hint">每行一个会话 ID。留空会清空固定名单，不影响单独设置的群。</span>` +
       `</div>` +
       `<div class="row">` +
       btn("保存目标", { act: "webhook-targets-save", glyph: "save", kind: "primary", sm: true, disabled: !webhookDirty }) +
@@ -1814,25 +2143,25 @@ RENDERERS.targets = () => {
       (webhookDirty ? badge("有未保存的改动", "accent") : "") +
       `</div>` +
       `<div class="field"><span class="field-label">固定目标（解析后）</span>` +
-      umoChips(webhook.resolved, "两份名单都是空的，Webhook 卡片将无处可发。") +
+      umoChips(webhook.resolved, "没有固定目标，可在群管理单独设置。") +
       `</div>` +
       kv([
         ["接收开关", webhook.enabled ? "已开启" : "已关闭（收到也不发）"],
         [
           "追番表联动",
           webhook.notify_watchers
-            ? "已开启 —— 追了这部番的会话也会收到"
-            : "已关闭 —— 只发上面这几个会话",
+            ? "已开启，允许群选择「仅本群在看」"
+            : "已关闭，其余选片方式仍可用",
         ],
         [
           "首推自动追番",
           webhook.auto_watch
-            ? "已开启 —— 上面这些会话的追番表里没有的番会自动补一条"
-            : "已关闭 —— 表里没有的番只发卡片，进度不动",
+            ? "已开启，仅对固定名单中选择继承或全部的群补建缺少的追番"
+            : "已关闭，下载不会自动创建追番",
         ],
       ]) +
       (webhook.notify_watchers
-        ? note("联动开着时，任何把这部番加进追番表的会话都会额外收到卡片。只想固定发某一处，就去「配置 · Webhook 接入」把 webhook_notify_watchers 关掉。", "warn")
+        ? note("联动只影响主动选择「仅本群在看」的群，单独追番不会收到下载卡。", "warn")
         : ""),
     foot: state.sessions.length
       ? `<div class="chips">` +
@@ -1863,7 +2192,7 @@ RENDERERS.targets = () => {
       btn("立即播报", { act: "push-now-custom", glyph: "play", kind: "primary", sm: true }) +
       btn("立即抓取 RSS", { act: "poll-now", glyph: "rss", sm: true }) +
       `</div>` +
-      note("这两个按钮都会真的往上面「生效目标」里的每个会话发消息，不是预演。想先看长相请去「卡片」页。", "warn"),
+      note("手动播报只发到顶部所选群。RSS 仅检查本群订阅，推送遵循该群的转发设置。", "warn"),
   });
 
   return (
@@ -1889,7 +2218,7 @@ const WEEKDAY_LABEL = Object.fromEntries(WEEKDAY_OPTIONS.slice(1));
 // 放同一张表里渲染与保存共用，分两处写迟早会漏改一处。
 const ANIRSS_FLAGS = [
   ["anirss_enabled", "enabled", "定时同步", "关掉之后这一页的「立即同步」照样能点，只是不再自动跑。"],
-  ["anirss_sync_watchlist", "sync_watchlist", "写进追番表", "ani-rss 的一条订阅对应追番表里的一行，下载到第几集就回填成看到第几集。"],
+  ["anirss_sync_watchlist", "sync_watchlist", "写进追番表", "补充本群追番条目，下载集数单独记录，不会改变观看进度。"],
   ["anirss_sync_subscriptions", "sync_subscriptions", "顺带建 RSS 订阅", "默认关：ani-rss 已经在下载了，再让插件推同一集多半只是刷屏。"],
   ["anirss_notify_on_change", "notify_on_change", "有变化才播报", "只在真的新增 / 更新 / 建订阅时发账目卡，两边没差异就不打扰。"],
 ];
@@ -1917,7 +2246,7 @@ const WEBHOOK_HEADER_TPL = "Content-Type: application/json\nX-Webhook-Token: 你
 // ani-rss 默认只勾了「开始下载 / 缺少集数 / 发生错误」，「下载完成」是没勾的。
 // 不勾它，进度回填这条链路永远不会被触发 —— 最容易漏的一步，值得在界面上写死。
 const WEBHOOK_STATUS_HINT =
-  "ani-rss 的「通知状态」里务必勾上「下载完成」：它默认没勾，不勾进度回填永远不触发。";
+  "ani-rss 的「通知状态」里务必勾上「下载完成」：它默认没勾，不勾就没有下载事件。";
 
 /** 当前配置能拼出哪些可用地址。域名只有用户自己知道，所以给的是带占位符的写法。 */
 function webhookEndpoints(webhook) {
@@ -1943,7 +2272,7 @@ function anirssRow(item, claimed) {
     .join(" · ");
 
   return (
-    `<div class="list-row${item.enabled ? "" : " is-off"}">` +
+    `<div class="list-row sub-entry${item.enabled ? "" : " is-off"}">` +
     `<div class="list-main">` +
     `<span class="list-title"><span class="text">${esc(item.title)}</span>` +
     (claimed ? badge("已认领", "ok") : badge("待同步", "accent")) +
@@ -1967,7 +2296,7 @@ RENDERERS.anirss = () => {
   if (!data) return viewbar("同步", "正在连接本地 ani-rss…") + skeletonDeck(3);
 
   const items = Array.isArray(data.items) ? data.items : [];
-  const claimed = new Set((data.links || []).map((row) => String(row.ani_id)));
+  const claimed = new Set((data.links || []).filter(row=>row.umo===state.umo).map((row) => String(row.ani_id)));
   const baseline = (data.targets || []).join("\n");
   const draft = state.anirssDraft ?? baseline;
   const dirty = draft !== baseline;
@@ -1980,7 +2309,7 @@ RENDERERS.anirss = () => {
   const connectionPanel = panel({
     eyebrow: "connection",
     title: "本地 ani-rss",
-    desc: "同步是单向的：插件只读 ani-rss，永远不回写。下载器里的配置是你的资产，同步没资格改它。",
+    desc: "连接与自动同步选项全局生效。立即同步和离线导入只写入顶部所选群，不修改下载器。",
     actions:
       btn("测试连接", { act: "anirss-test", glyph: "stethoscope", sm: true }) +
       btn("立即同步", {
@@ -2034,7 +2363,7 @@ RENDERERS.anirss = () => {
     body:
       `<div class="field">` +
       `<textarea rows="5" placeholder="aiocqhttp:FriendMessage:10000" data-live="anirss-targets-draft">${esc(draft)}</textarea>` +
-      `<span class="field-hint">这里同时决定「写进谁的追番表」：ani-rss 是一台机器上的下载器，进度理应只落到你自己的会话。留空则同步不会执行。</span>` +
+      `<span class="field-hint">此处为全局定时同步名单。手动同步和导入只针对顶部选中的群。</span>` +
       `</div>` +
       `<div class="row">` +
       btn("保存目标", {
@@ -2091,7 +2420,7 @@ RENDERERS.anirss = () => {
       btn("清空", { act: "anirss-import-clear", glyph: "close", kind: "ghost", sm: true }) +
       `</div>`,
     foot: note(
-      "导入是「合并」而不是「覆盖」：本地没有的补上、进度只往前推，本地多出来的条目一律保留。",
+      "仅补充当前群缺少的作品，保留已有进度和订阅。",
     ),
   });
 
@@ -2106,7 +2435,7 @@ RENDERERS.anirss = () => {
     eyebrow: "webhook",
     title: "Webhook 反推",
     desc:
-      "让 ani-rss 每下完一集主动推一条过来：群里当场收到卡片、追番进度立刻往前推，" +
+      "ani-rss 可在下载完成时主动回调，按群的选片设置发卡，" +
       "既不用等下一次同步，也不用让服务器连回你家。",
     actions:
       btn("复制请求头", { act: "anirss-webhook-copy", arg: "header", glyph: "copy", kind: "ghost", sm: true }) +
@@ -2116,13 +2445,13 @@ RENDERERS.anirss = () => {
       badge("接收开关 " + (webhook.enabled ? "已开" : "未开"), webhook.enabled ? "ok" : "warn") +
       badge("令牌 " + (webhook.token_set ? "已设置" : "未设置"), webhook.token_set ? "ok" : "warn") +
       badge("独立端口 " + (webhookPort || "未开"), webhookPort ? "ok" : "warn") +
-      badge("进度回填 " + (webhook.auto_progress ? "已开" : "未开"), webhook.auto_progress ? "ok" : "") +
+      badge("下载和观看分别记录","ok") +
       badge("自动追番 " + (webhook.auto_watch ? "已开" : "未开"), webhook.auto_watch ? "ok" : "") +
       `</div>` +
       (webhookReady
         ? ""
         : note(
-            "接收开关 / 令牌 / 独立端口 三项齐了才能被外部直连，去「配置 · Webhook 接入」里补齐。",
+            "接收开关 / 令牌 / 独立端口 三项齐了才能被外部直连，去「全局配置 · 下载与入库通知」里补齐。",
             "warn",
           )) +
       `<div class="field" style="margin-top:var(--gap)">` +
@@ -2135,15 +2464,15 @@ RENDERERS.anirss = () => {
       `<div class="field"><span class="field-label">消息内容（Body）</span>` +
       `<pre class="output">${esc(WEBHOOK_BODY_TPL)}</pre></div>` +
       `<div class="field"><span class="field-label">卡片发给谁</span>` +
-      umoChips(webhook.targets, "两条链都没有目标，收到也发不出去。") +
+      umoChips(webhook.targets, "无固定名单，按各群选片设置。") +
       `<span class="field-hint">` +
       (webhook.targets_own
         ? "这是 Webhook 专用名单。改它去「播报」页的「Webhook 通知目标」。"
-        : "当前沿用每日播报的目标。想让下载通知单独进某个群，去「播报」页填「Webhook 通知目标」。") +
+        : "到「群管理 › 下载选片」指定接收作品。") +
       `</span></div>` +
       note(WEBHOOK_STATUS_HINT, "warn") +
       (silentKinds.length
-        ? note("已静默：" + silentKinds.join("、") + " —— 这些事件只回填进度、不发卡片。")
+        ? note("已静默：" + silentKinds.join("、") + " —— 这些事件只做记录，不发卡片。")
         : note(
             "两个状态都勾会一集来两条。想都收但只看一张卡片，把不想看的那个填进 webhook_silent_kinds。",
           )),
@@ -2180,8 +2509,8 @@ RENDERERS.anirss = () => {
 
   const itemsPanel = panel({
     eyebrow: "entries",
-    title: "ani-rss 里的订阅",
-    desc: "同步只做两件事：本地没有的补上、进度往前推。ani-rss 里删掉的条目这边只报「已失联」，绝不自动删。",
+    title: "ani-rss 的全部订阅 · 本群认领情况",
+    desc: "仅补充本群缺少的作品，单独记录资源。下载器删除条目时会标记失联，保留群追番。",
     body: items.length
       ? `<div class="list">${items.map((row) => anirssRow(row, claimed.has(String(row.ani_id)))).join("")}</div>`
       : emptyState(
@@ -2197,7 +2526,7 @@ RENDERERS.anirss = () => {
 
   const buckets = [
     ["新增追番", last.added],
-    ["进度更新", last.updated],
+    ["条目更新", last.updated],
     ["新建订阅", last.subscribed],
     ["已失联", last.orphans],
     ["失败", last.failures],
@@ -2249,7 +2578,7 @@ RENDERERS.anirss = () => {
 
 // 预览缓存的键要把「主题 × 卡片类型 × 渲染器」三者都算进去，
 // 否则换了类型还会拿到上一次的图。
-const shotKey = (themeKey) => themeKey + "|" + state.cards.kind + "|" + (state.cards.renderer || "auto");
+const shotKey = (themeKey) => themeKey + "|" + state.cards.kind + "|" + (state.cards.renderer || "configured");
 
 async function fetchShot(themeKey) {
   const key = shotKey(themeKey);
@@ -2278,13 +2607,15 @@ async function fetchShot(themeKey) {
  * 并发只会让它们互相抢 CPU、一起变慢甚至超时，所以这里刻意一张一张来。
  */
 async function fetchShots(keys) {
+  const { kind, renderer } = state.cards;
   for (const key of keys) {
+    if (state.view !== "cards" || kind !== state.cards.kind || renderer !== state.cards.renderer) break;
     await fetchShot(key);
   }
 }
 
 // 覆盖 chunk3 里的占位实现：进页面只预渲染「当前主题」那一张，
-// 剩下五张等用户点「全部渲染」或单独点某一张时再来。
+// 其余主题等用户点「全部渲染」或单独点某一张时再来。
 LOADERS.cards = async () => {
   if (!state.overview) await loadOverview();
   void fetchShots([state.theme]);
@@ -2301,6 +2632,8 @@ function cardTile(theme) {
     stage =
       `<img src="${attr(shot.data_uri)}" alt="${attr(theme.name + " 主题的" + label)}" />` +
       `<button class="icon-btn xs card-tile-zoom" type="button" data-act="card-zoom" data-arg="${attr(theme.key)}" title="放大看原图" aria-label="放大看原图">${icon("fit", "sm")}</button>`;
+  } else if (shot && shot.text) {
+    stage = `<pre class="card-plain" tabindex="0">${esc(shot.text)}</pre>`;
   } else if (shot && shot.error) {
     stage = `<div class="empty"><strong>渲染失败</strong><span>${esc(shot.error)}</span></div>`;
   } else if (!busy) {
@@ -2311,7 +2644,7 @@ function cardTile(theme) {
   }
   if (busy) stage += `<div class="busy-veil"><span class="spinner"></span></div>`;
 
-  const foot = shot && shot.data_uri ? bytes(shot.bytes) : theme.tagline;
+  const foot = shot?.text ? "纯文本" : shot?.data_uri ? bytes(shot.bytes) : theme.tagline;
 
   return (
     `<article class="card-tile">` +
@@ -2320,7 +2653,7 @@ function cardTile(theme) {
     `<strong>${esc(theme.name)}</strong><small>${esc(foot)}</small>` +
     `<span class="row tight" style="margin-inline-start:auto">` +
     iconBtn("refresh", { act: "card-redraw", arg: theme.key, title: "重新渲染", xs: true }) +
-    iconBtn("download", { act: "card-download", arg: theme.key, title: "下载 PNG", xs: true }) +
+    iconBtn("download", { act: "card-download", arg: theme.key, title: "下载预览", xs: true }) +
     iconBtn("palette", { act: "card-apply", arg: theme.key, title: "把这个主题设为当前预览主题", xs: true }) +
     `</span>` +
     `</div>` +
@@ -2342,16 +2675,17 @@ RENDERERS.cards = () => {
   const controls = panel({
     eyebrow: "preview",
     title: "卡片预览",
-    desc: "这里渲染的是真卡片：走的是插件实际用的那条渲染链，看到什么样，聊天里就是什么样（数据是示例数据）。",
+    desc: "使用示例数据和群聊同一套模板，不会发送到群。",
     body:
       `<div class="row">` +
       segmented(kinds, state.cards.kind, "card-kind") +
+      "</div><div class=\"row card-tools\">" +
       `<span class="field-hint">渲染方式</span>` +
       selectHtml("renderer", renderers, state.cards.renderer, { act: "card-renderer" }) +
       btn("渲染全部主题", { act: "cards-render-all", glyph: "play", kind: "primary", sm: true }) +
       btn("清空预览缓存", { act: "cards-clear", glyph: "trash", sm: true, kind: "ghost" }) +
       `</div>` +
-      note("渲染一张要开一次无头浏览器，六张会串行跑，慢是正常的。「跟随配置」表示用「配置 · 卡片与渲染」里的偏好。") +
+      note("预览按顺序逐张生成。「跟随配置」使用全局渲染方式，可在本页临时切换。") +
       (cooling
         ? note("HTML 渲染正在冷却（连续失败 3 次会暂停两分钟），现在渲出来的可能是 Pillow 版本。", "warn")
         : ""),
@@ -2360,7 +2694,7 @@ RENDERERS.cards = () => {
   return (
     viewbar(
       "卡片",
-      "六套主题 × 四种卡片，挑一套顺眼的写进配置",
+      themes.length + " 套主题 · " + kinds.length + " 种卡片",
       btn("刷新", { act: "reload", glyph: "refresh", sm: true, kind: "ghost" }),
     ) +
     `<div class="deck wide" style="margin-bottom:var(--gap)">${controls}</div>` +
@@ -2689,7 +3023,10 @@ async function reloadCurrent() {
  * 拉失败时只把缓存标记清掉，下次进概览再重试，绝不能让主操作看起来失败了。
  */
 async function touchOverview() {
+  VIEW_LOADED.delete("group");
+  verification=[];
   try {
+    await ensureSessions({force:true});
     await loadOverview();
     paintTabs();
   } catch {
@@ -2712,7 +3049,17 @@ function watchTitleOf(id) {
 
 /** 追番清单的六个字段改动共用一条链路：写库 → 重拉 → 刷新徽标 → 重渲染。 */
 async function watchOp(op, id, value) {
-  await apiPost("watchlist", { op, id, value });
+  const rev = scopeRevision;
+  const old = state.watch.items.find(row => String(row.id) === String(id));
+  try {
+    if (op === "progress" && old?.total && value > old.total) {
+      throw new Error("本群记录的总数为 " + old.total + " 集。请先核对番剧和总集数，进度已保留。");
+    }
+    await apiPost("watchlist", { op, id, value, umo:requiredUmo() });
+  } catch (error) {
+    if (rev === scopeRevision) render("watch");
+    throw error;
+  }
   await loadWatch();
   await touchOverview();
   render("watch");
@@ -2731,8 +3078,9 @@ async function subOp(op, extra = {}, ok = "") {
     return null;
   }
   const result = await apiPost("subs", { op, umo: state.umo, ...extra });
+  if (result.ok===false) toast(result.message || "操作未完成","warn");
   if (result && typeof result.message === "string") subMessage = result.message;
-  if (ok) toast(ok, "ok");
+  if (ok && result.ok!==false) toast(ok, "ok");
   await loadSubs();
   await touchOverview();
   render("subs");
@@ -2878,6 +3226,106 @@ const intValue = (node) => Math.max(0, Math.trunc(Number(node?.value) || 0));
  * 比如行 id、主题名），node 是触发的那个元素（下拉和开关的值要现取）。
  */
 const ACTIONS = {
+  "group-jump": arg => {
+    if (["watch","subs"].includes(arg)) go(arg);
+    else ACTIONS["group-section"](arg);
+  },
+  "group-section": arg => {
+    groupPage = arg;
+    render();
+    $('.view[data-view="group"]').scrollTop=0;
+  },
+  "group-names": async () => {
+    await reloadScope({names:true});
+    toast("群列表已刷新","ok");
+  },
+  "group-field": (key,node) => {
+    const next = node.type === "checkbox" ? (node.checked?"1":"0") : node.value;
+    rememberGroup(key,next);
+    if (key==="webhook_mode") render();
+  },
+  "group-save": async () => {
+    const patch = {...groupPatch};
+    if (!Object.keys(patch).length) return;
+    if (patch.webhook_mode || patch.webhook_selection) {
+      const label = webhookModes.find(([key])=>key===groupValue("webhook_mode"))?.[1];
+      const detail = groupValue("webhook_mode")==="selected" ? " · "+groupValue("webhook_selection").length+" 部" : "";
+      if (!await ask(`${shortUmo(state.umo)} 将使用「${label}」${detail}。`,{title:"更新下载通知范围",yes:"保存",kind:"primary"})) return;
+    }
+    const result = await groupOp("save",{patch});
+    state.group.settings = result.settings;
+    for (const key of Object.keys(patch)) if (groupPatch[key]===patch[key]) delete groupPatch[key];
+    toast("本群设置已保存","ok");
+    await reloadScope();
+  },
+  "group-reset": () => { groupPatch={}; render(); },
+  "download-pick": (key,node) => {
+    const values = groupValue("webhook_selection").filter(x=>selectedWorkKey(x)!==key);
+    if (node.checked) values.push({id:Number(node.dataset.sid),title:node.dataset.title});
+    changeSelection(values);
+  },
+  "download-add": () => {
+    const input = $("#work-key").value.trim();
+    if (!input) throw new Error("请输入作品编号或完整番名");
+    const found = input.match(/^(?:#|https?:\/\/(?:bgm\.tv|bangumi\.tv)\/subject\/)?([1-9]\d{0,9})(?:\s+(.+))?$/);
+    const item = found ? {id:Number(found[1]),title:found[2]||""} : {id:0,title:input};
+    const values = groupValue("webhook_selection").filter(x=>selectedWorkKey(x)!==selectedWorkKey(item));
+    changeSelection([...values,item]);
+  },
+  "group-retry": async arg => {
+    if (!await ask(`将尝试再次发往 ${shortUmo(state.umo)}。如果群里已收到，请取消以免重复。`,{title:"确认补投",yes:"再次发送"})) return;
+    const result=await groupOp("retry",{id:Number(arg)});
+    toast(result.sent?"平台已接受":"请查看最新状态",result.sent?"ok":"warn");
+    await reloadScope();
+  },
+  "group-verify": async () => {
+    verification=(await groupOp("verify")).items;
+    if (!verification.length) toast("本群还没有订阅");
+    render();
+  },
+  "verify-close": () => { verification=[]; render(); },
+  "verify-preview": arg => {
+    const row = verification.find(r=>r.id===Number(arg));
+    return previewBind("sub",row.id,row.external);
+  },
+  "group-preview": arg => {
+    const [category,id] = arg.split("-");
+    return previewBind(category,Number(id),Number($("#bind-"+arg).value));
+  },
+  "group-undo": async arg => {
+    if (!await ask("只在原字段未被再次改动时恢复。",{title:shortUmo(state.umo)+" · 撤销修改",yes:"撤销"})) return;
+    await groupOp("undo",{id:Number(arg)});
+    toast("已恢复","ok");
+    await reloadScope();
+  },
+  "group-facts": async arg => {
+    const {id,title}=state.group.items[Number(arg)];
+    const host=$("#facts-"+arg);
+    const data=await groupOp("facts",{id,title});
+    host.innerHTML=`<div class="facts-list">${data.items.map(row=>
+      `<div><span>${clock(row.at)}</span> ${esc(stages[row.source] || row.source)} · ${row.episode ? "第 "+esc(row.episode)+" 集":"未识别集数"} `+
+      (row.original && row.original!==row.episode ? `原编号 ${esc(row.original)} `:"")+
+      (row.revision>1 ? `v${esc(row.revision)} `:"")+`<small>${esc(row.detail)}</small></div>`).join("") || note("还没有逐集记录。")}</div>`;
+  },
+  "group-sources": async arg => {
+    await loadSubs();
+    await openSources(state.subs.items.find(item=>item.id===Number(arg)));
+  },
+  "sub-switch": arg => openSources(state.subs.items.find(item=>item.id===Number(arg))),
+  "import-mode": (_,node) => { importStrategy=node.value; },
+  "provider-add": (key,node) => changeProviders(key,[...providerValues(key),node.value]),
+  "provider-custom": key => changeProviders(key,[...providerValues(key),$("#prov-"+key).value.trim()]),
+  "provider-remove": arg => {
+    const [key,index]=arg.split(":");
+    changeProviders(key,providerValues(key).filter((_,i)=>i!==Number(index)));
+  },
+  "provider-move": arg => {
+    const [key,pos,direction]=arg.split(":");
+    const values=[...providerValues(key)];
+    const idx=Number(pos), to=idx+Number(direction);
+    if (to>=0 && to<values.length) [values[idx],values[to]]=[values[to],values[idx]];
+    changeProviders(key,values);
+  },
   /* — 通用 — */
   reload: () => reloadCurrent(),
 
@@ -2895,7 +3343,7 @@ const ACTIONS = {
   },
 
   "push-now": async () => {
-    const result = await apiPost("push_now", { targets: [], weekday: 0 });
+    const result = await apiPost("push_now", { targets: [requiredUmo()], weekday: 0 });
     toast(
       result?.sent ? "已向 " + num(result.sent) + " 个会话播报今日新番" : "没有生效的播报目标",
       result?.sent ? "ok" : "warn",
@@ -2904,9 +3352,9 @@ const ACTIONS = {
   },
 
   "poll-now": async () => {
-    const result = await apiPost("poll_now", { umo: "" });
+    const result = await apiPost("poll_now", { umo: requiredUmo() });
     toast(
-      result?.pushed ? "抓到并推送了 " + num(result.pushed) + " 条更新" : "所有订阅都没有新条目",
+      result?.pushed ? "抓到并推送了 " + num(result.pushed) + " 条更新" : "本轮未发送消息，详情见群管理的投递记录",
       result?.pushed ? "ok" : "info",
     );
     await refreshOverview();
@@ -2928,7 +3376,7 @@ const ACTIONS = {
   },
 
   "webhook-test": async () => {
-    const result = await apiPost("webhook/test");
+    const result = await apiPost("webhook/test",{umo:requiredUmo()});
     toast(
       "测试事件已投递 " + num(result?.delivered) + " / " + num(result?.targets) + " 个目标",
       result?.delivered ? "ok" : "warn",
@@ -2975,24 +3423,23 @@ const ACTIONS = {
   "pick-umo": async (arg, node) => {
     const next = String(node?.value || "");
     if (next === state.umo) return;
-    state.umo = next;
-    // 换会话等于换了一整套上下文，上一会话的搜索结果 / 回执留着只会误导。
-    state.search = { keyword: "", items: [], busy: false };
-    watchSuggest = { title: "", items: [] };
-    subSources = { name: "", items: [] };
-    subMessage = "";
-    exportText = "";
+    if ((Object.keys(groupPatch).length || state.subDraft.name || state.subDraft.value || state.importText || state.anirssImportDraft ||
+        (state.anirss && state.anirssDraft!=null && state.anirssDraft!==(state.anirss.targets||[]).join("\n")) ||
+        (excludeDraft.saved && excludeDraft.saved !== JSON.stringify(excludeValues()))) &&
+        !await ask("切换后会清空当前群未保存的设置与输入。",{title:"切换群聊",yes:"切换群聊"})) {
+      paintSession();
+      return;
+    }
+    clearScopedState(next);
+    paintSession();
     saveState();
-    VIEW_LOADED.delete("watch");
-    VIEW_LOADED.delete("subs");
-    VIEW_LOADED.delete("targets");
-    await loadView(state.view, { force: true });
+    render();
   },
   /* — 追番 — */
   "watch-filter": (arg) => {
     state.watch.status = arg || "";
     saveState();
-    void loadWatch().then(() => render("watch"));
+    return loadWatch().then(() => render());
   },
 
   "watch-progress": (arg, node) => watchOp("progress", arg, intValue(node)),
@@ -3031,12 +3478,12 @@ const ACTIONS = {
 
   "watch-add": async (arg) => {
     if (!state.umo) {
-      toast("先在右上角选一个会话，追番清单是按会话存的", "warn");
+      toast("请先选择追番所属群聊", "warn");
       return;
     }
     const result = await apiPost("watchlist/add", { umo: state.umo, query: arg });
     // 后端顺手做了跨源匹配，把能订阅的 RSS 源一并带回来，直接摆到用户眼前。
-    watchSuggest = { title: arg, items: result?.suggestions || [] };
+    watchSuggest = { title: result.suggestions?.[0]?.title || arg, items: result?.suggestions || [] };
     if (result?.message) toast(result.message, "ok", 6000);
     await loadWatch();
     await touchOverview();
@@ -3057,13 +3504,15 @@ const ACTIONS = {
     const result = await apiPost("subs", {
       op: "add",
       umo: state.umo,
+      subject_id:watchSuggest.items.find(item=>item.url===arg)?.subject_id || 0,
       value: (watchSuggest.title + " " + arg).trim(),
     });
     if (result && typeof result.message === "string") subMessage = result.message;
     toast(result?.ok ? "已订阅这个源" : result?.message || "订阅失败", result?.ok ? "ok" : "warn", 6000);
     VIEW_LOADED.delete("subs");
     await touchOverview();
-    render("watch");
+    if (result.ok) { await loadSubs(); await offerSources(result.name || watchSuggest.title); }
+    render();
   },
 
   /* — 订阅 — */
@@ -3087,7 +3536,8 @@ const ACTIONS = {
     const result = await subOp("add", { value: (name + " " + state.subDraft.value).trim() });
     if (result?.ok) {
       state.subDraft = { value: "", name: "" };
-      render("subs");
+      render();
+      await offerSources(result.name || name);
     }
   },
 
@@ -3122,14 +3572,17 @@ const ACTIONS = {
   },
 
   "sub-source-pick": async (arg) => {
-    const option = subSources.items.find((row) => String(row.index) === String(arg));
+    const option = arg==="0" ? {group_id:"",label:"全部源"} : subSources.items.find((row) => String(row.index) === String(arg));
     if (!option) {
       toast("这个候选已经不在列表里了，重新列一次", "warn");
       return;
     }
     // 订阅名沿用「名称」框里的番名，这样之后写番名就能 /unsub。
-    const name = (state.subDraft.name || subSources.name).trim();
-    const result = await subOp("add", { value: (name + " " + option.url).trim() });
+    const name = subSources.name;
+    if (subSources.id && !await ask(shortUmo(state.umo)+" · "+name+" → "+option.label,{title:"确认切换发布源",yes:"切换",kind:"primary"})) return;
+    const result = subSources.id ?
+      await subOp("source",{id:subSources.id, mikan_id:subSources.mid,group_id:option.group_id,original_url:subSources.url}) :
+      await subOp("add", { value: (name + " " + option.url).trim() });
     if (result?.ok) {
       subSources = { name: "", items: [] };
       state.subDraft = { value: "", name: "" };
@@ -3164,7 +3617,14 @@ const ACTIONS = {
       toast("这不是合法的 JSON：" + errText(error), "err", 6000);
       return;
     }
-    const result = await apiPost("import", { payload, umo: state.umo });
+    const options = {payload,umo:requiredUmo(),strategy:importStrategy};
+    const preview = await apiPost("import",{...options,preview:true});
+    const labels = {add:"新增",merge:"补充",skip:"跳过",replace:"覆盖",limit:"达到上限",conflict:"编号冲突"};
+    const summary = preview.changes.slice(0,12).map(x=>(labels[x.action]||x.action)+"　"+x.name);
+    const countsText = Object.entries(preview.counts).map(([k,v])=>({watchlist:"追番",subscriptions:"订阅",prefs:"偏好",skipped:"跳过"}[k]||k)+" "+v).join(" · ");
+    if (!await ask([countsText,...summary,preview.changes.length>12?"…共 "+preview.changes.length+" 条":""].join("\n"),
+        {title:"导入到 "+shortUmo(state.umo),yes:"确认导入",kind:importStrategy==="replace"?"danger":"primary"})) return;
+    const result = await apiPost("import", options);
     const counts = result?.counts || {};
     const detail = Object.entries(counts)
       .map(([key, value]) => key + " " + num(value))
@@ -3206,7 +3666,7 @@ const ACTIONS = {
     const targets = splitTargets(state.webhookDraft);
     await apiPost("targets", { targets, chain: "webhook" });
     toast(
-      targets.length ? "Webhook 卡片将只发这 " + num(targets.length) + " 个会话" : "已清空，Webhook 改回沿用播报目标",
+      targets.length ? "已设置 " + num(targets.length) + " 个固定目标" : "已清空固定名单，各群单独设置仍然生效",
       "ok",
     );
     await loadView("targets", { force: true });
@@ -3235,7 +3695,7 @@ const ACTIONS = {
   },
 
   "push-now-custom": async () => {
-    const result = await apiPost("push_now", { targets: [], weekday: pushWeekday });
+    const result = await apiPost("push_now", { targets: [requiredUmo()], weekday: pushWeekday });
     toast(
       result?.sent ? "已向 " + num(result.sent) + " 个会话播报" : "没有生效的播报目标",
       result?.sent ? "ok" : "warn",
@@ -3262,7 +3722,7 @@ const ACTIONS = {
   // 手点同步默认 force：会先让 ani-rss 重扫一遍 RSS。手点的人通常刚在下载器里
   // 加完订阅，若等它自己轮询，看到「没有变化」会以为同步坏了。
   "anirss-sync": async () => {
-    const result = await apiPost("anirss/sync", { targets: [], force: true });
+    const result = await apiPost("anirss/sync", { targets: [requiredUmo()], force: true });
     if (!result?.ok) {
       toast("同步没跑起来：" + (result?.error || "未知原因"), "err", 7000);
     } else {
@@ -3288,7 +3748,7 @@ const ACTIONS = {
       toast("先把 ani-rss 导出的 JSON 粘进文本框", "warn");
       return;
     }
-    const result = await apiPost("anirss/import", { payload: text, targets: [] });
+    const result = await apiPost("anirss/import", { payload: text, targets: [requiredUmo()] });
     if (!result?.ok) {
       toast("导入失败：" + (result?.error || "未知原因"), "err", 7000);
       return;
@@ -3391,12 +3851,16 @@ const ACTIONS = {
     await fetchShot(arg);
   },
 
-  "card-download": (arg) =>
-    bridge.download(
+  "card-download": async (arg) => {
+    await fetchShot(arg);
+    const shot = state.cards.shots.get(shotKey(arg));
+    if (!shot || shot.error) return toast("请先完成预览", "warn");
+    return bridge.download(
       "card/download",
       { theme: arg, kind: state.cards.kind, renderer: state.cards.renderer || "" },
-      "nexus_" + state.cards.kind + "_" + arg + ".png",
-    ),
+      "nexus_" + state.cards.kind + "_" + arg + (shot.text ? ".txt" : ".png"),
+    );
+  },
 
   "card-zoom": (arg) => {
     const shot = state.cards.shots.get(shotKey(arg));
@@ -3431,6 +3895,16 @@ const ACTIONS = {
  * 看着像已经在删了，用户反而不敢点「取消」。
  */
 const CONFIRMS = {
+  "push-now": () => scopeConfirmation("发送全站日历到当前群"),
+  "push-now-custom": () => scopeConfirmation("发送全站日历到当前群"),
+  "poll-now": () => scopeConfirmation("检查本群 RSS 并推送更新"),
+  "webhook-test": () => scopeConfirmation("向当前群发送测试卡"),
+  "anirss-sync": () => scopeConfirmation("同步到当前群"),
+  "anirss-import": () => scopeConfirmation("导入到当前群"),
+  "sub-disable-all": () => scopeConfirmation("暂停本群全部订阅"),
+  "sub-enable-all": () => scopeConfirmation("启用本群全部订阅"),
+  "targets-save": () => ({title:"保存全局新番日历名单",body:splitTargets(state.targetsDraft).map(shortUmo).join("、") || "清空全局固定名单",yes:"保存"}),
+  "webhook-targets-save": () => ({title:"保存全局下载通知名单",body:splitTargets(state.webhookDraft).map(shortUmo).join("、") || "清空全局固定名单，单独设置的群不变。",yes:"保存"}),
   "watch-delete": (arg) => ({
     title: "移除「" + watchTitleOf(arg) + "」？",
     body: "这一条的观看进度和评分会一起丢掉，之后重新加要从头记。",
@@ -3468,14 +3942,18 @@ async function dispatch(act, arg, node) {
     toast("这个按钮还没接上处理逻辑：" + act, "warn");
     return;
   }
+  const rev = scopeRevision;
   const spec = CONFIRMS[act] ? CONFIRMS[act](arg) : null;
   if (spec && !(await ask(spec.body, spec))) return;
+  if (rev!==scopeRevision) return;
   const busy = node && node.tagName === "BUTTON" ? node : null;
   await withBusy(busy, () => handler(arg, node));
 }
 
 /** data-live 的实时同步表：只改 state，不重渲染（否则输入框会丢焦点）。 */
 const LIVE_SETTERS = {
+  "find-work": value => { workFilter=value; filterWorks(); },
+  "config-search": value => { configFilter=value; filterConfig(); },
   "search-keyword": (value) => {
     state.search.keyword = value;
   },
@@ -3711,8 +4189,15 @@ function wireEvents() {
     });
   }
 
+  $("#scope-switch")?.addEventListener("change", onViewChange);
   const views = $("#views");
   if (views) {
+    views.addEventListener("toggle",event=>{
+      const el=event.target;
+      if (configFilter || !el.matches(".config-section")) return;
+      if (el.open) openConfig.add(el.dataset.key);
+      else openConfig.delete(el.dataset.key);
+    },true);
     views.addEventListener("click", onViewClick);
     views.addEventListener("change", onViewChange);
     views.addEventListener("input", onViewInput);
@@ -3749,6 +4234,7 @@ async function boot() {
       location.hash = "#/" + prefs.view;
     }
 
+    await ensureSessions();
     applyDense();
     state.ready = true;
     wireEvents();

@@ -213,6 +213,19 @@ def pick_by_season(query: str, candidates: Sequence[Subject]) -> Subject | None:
         return None
     wanted = season_number(query)
     if not wanted:
+        # 宣传短片经常排在同名 TV 之前，用户明确搜 CM / PV 时仍遵从原顺序。
+        from ..titles import normalize
+        from .identity import promo
+
+        if promo(candidates[0]) and not any(
+            token in query.lower() for token in ("pv", "cm", "宣传片", "预告片")
+        ):
+            for candidate in candidates[1:]:
+                if not promo(candidate) and normalize(query) in {
+                    normalize(candidate.name),
+                    normalize(candidate.name_cn),
+                }:
+                    return candidate
         return candidates[0]
 
     def rank(pair: tuple[int, Subject]) -> tuple[int, float, int]:

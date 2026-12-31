@@ -1,52 +1,45 @@
-# 开发与维护
+# 开发与验证
 
-[← 返回首页](../README.md)
+[← 返回首页](../README.md) · [数据迁移与备份](troubleshooting.md)
 
-```
-astrbot_plugin_bangumi_nexus/
-├── main.py                 指令与函数工具入口，只做「事件 ↔ 服务」翻译
-├── nexus/
-│   ├── config.py           配置解析与校验
-│   ├── http.py             统一 HTTP 客户端：重试 / 缓存 / 并发闸门 / 统计
-│   ├── store.py            SQLite 持久层（全异步）
-│   ├── titles.py           标题归一化、季度换算、放送周期解析
-│   ├── catalog.py          指令目录（帮助卡与管理页共用同一份数据）
-│   ├── sources/            8 个数据源适配器，一个源一个文件
-│   ├── services/           业务层：搜索 / 追番 / 订阅 / 通知 / 调度 / Webhook / ani-rss / 体检
-│   ├── render/             6 主题 + 15 套 HTML 模板 + Pillow 兜底 + 降级引擎
-│   └── web/                管理页后端与独立 Webhook 监听
-├── pages/nexus/            管理页前端（原生 JS，无构建步骤）
-├── tests/                  纯函数单测（标题归一化 / 季度换算 / RSS 解析 / 配置强转 …）
-└── assets/                 Logo、卡片预览图、管理页截图
-```
+## 从哪里读代码
 
-几条内部约定，改代码前值得知道：
+| 路径 | 职责 |
+| --- | --- |
+| `main.py`、`nexus/catalog.py` | 生命周期、群指令、权限、帮助和 LLM 查询工具 |
+| `_conf_schema.json`、`nexus/settings.py`、`nexus/config.py` | 宿主分组、旧字段迁移、运行时配置 |
+| `nexus/store.py`、`nexus/schema.py` | SQLite、群清单、订阅、同步关系和增量建表 |
+| `nexus/journal.py`、`nexus/services/delivery.py` | 逐集事实、按目标去重、任务领取、发送与回执 |
+| `nexus/services/tracking.py`、`personal.py` | 正片放送、本群今日表、个人进度快照与周报 |
+| `nexus/services/feeds.py`、`subscriptions.py`、`picker.py` | 订阅、首轮起点、版本归并、并发选源 |
+| `nexus/services/groups.py`、`nexus/web/groups.py` | 群名、按群选片、作品汇总、核验、预览和撤销 |
+| `nexus/sources/`、`nexus/render/` | 上游接口适配、HTML 模板、独立主题结构和备用绘图 |
+| `nexus/web/`、`pages/nexus/` | 插件扩展路由、独立 Webhook 监听与原生管理页 |
 
-- **服务层不依赖 AstrBot SDK。** `nexus/services/` 只接收一个 `Deps` 容器、只返回 `Reply` 对象，
-  由 `main.py` 翻译成消息链。所以服务层可以脱离 AstrBot 单独跑测试，`tests/` 里的用例就是这么干的。
-- **指令目录只有一份。** 帮助卡、管理页的指令表、[完整指令](commands.md) 里的指令表以 `catalog.py` 为准；测试检查文档是否覆盖全部指令。
-- **主题变量只有一份。** `render/themes.py` 里每个主题 28 个 CSS 变量，卡片模板和管理页样式表共用，
-  管理页的 `theme.css` 由 `scripts/build_theme_css.py` 生成。
-- **注释解释「为什么」，不解释「是什么」。** 代码本身应该已经说清楚做了什么。
+## 本地回归
 
-## 跑单测
+目录名保持 `astrbot_plugin_bangumi_nexus`。在独立 Python 环境安装与目标宿主相符的 AstrBot SDK 和测试依赖。测试使用临时数据目录，勿指向正在运行的实例。
 
 ```bash
-pip install -r requirements-dev.txt
-python -m ruff format .
+python -m pip install -r requirements.txt -r requirements-dev.txt
 python -m ruff check .
+python -m ruff format --check .
 python -m pytest
+node --check pages/nexus/app.js
 ```
 
-单测**完全离线**：需要 HTML 的用例都读 `tests/fixtures/` 下的静态样本，不会访问任何站点，
-所以断网、被墙、上游改版都不会让它变红。覆盖的是最容易悄悄坏掉的部分 —— 标题归一化与季度换算、
-RSS / Webhook 载荷解析、配置强转、SQLite 持久层、管理页 API，以及「帮助卡上的指令是否真的注册了」这类一致性检查。
+测试通过本地 SQLite 和模拟上游验证群隔离、首轮失败恢复、重复回调、切换来源、资料冲突、跨周同步、配置迁移和组件接线。修改发送流程时，分别覆盖平台成功、明确拒绝、超时与插件重载。修改群切换时，检查尚未返回的旧请求、未保存草稿、双群同名作品和手机屏幕。
 
-欢迎 issue 与 PR。报 bug 时请附上 `/番剧诊断` 的结果和相关日志片段。
+## 维护约定
 
-## 文档维护
+- 群作用域以完整会话 ID 为键，群名只展示。数据库里的进度、各源逐集事件和个人记录分开维护。
+- 订阅采集结果与待发送记录一起提交，网络请求放在事务外。发送超时留给管理员核对。过期卡片不得覆盖换源后的新地址。
+- 配置分组同步更新中英文翻译和 [配置参考](configuration.md)。隐藏字段用于接住旧配置。修改迁移逻辑时，用宿主真实的配置加载器验证首次保存和二次加载。
+- 指令变更同步更新装饰器、目录、[指令参考](commands.md) 和帮助图。主题定义在 `nexus/render/themes.py`，独立结构在 `editions.py`。
 
-- 首页只保留简介、安装、常用操作与文档导航，不堆放版本号、修复历史或完整参数表。
-- 指令与配置参考分别维护在 `docs/commands.md` 和 `docs/configuration.md`；新增功能时同步对应专题文档。
-- 更新记录只写入 [CHANGELOG](../CHANGELOG.md)。
-- 图片路径从 `docs/` 引用时使用 `../assets/`。修改后运行文档测试，检查相对链接、锚点、指令和配置项覆盖。
+```bash
+python scripts/build_theme_css.py
+python scripts/render_cards.py --no-logo
+```
+
+生成帮助图时需安装 Playwright 和 Chromium，运行期可使用 AstrBot 自带的绘图服务。上线前备份配置及 SQLite，在副本上跑迁移，确认清单、订阅、偏好和去重记录一致。重载后核对插件状态、管理页和后台任务，避免为验证而向真实群发送测试通知。

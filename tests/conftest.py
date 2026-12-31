@@ -52,3 +52,99 @@ def read_fixture(fixtures_dir: Path):
         return (fixtures_dir / name).read_text(encoding="utf-8")
 
     return _read
+
+
+@pytest.fixture
+async def flow(tmp_path):
+    """真实 SQLite 和服务组合。网络、平台发送和绘图是边界替身。"""
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock
+
+    from nexus.activity import ActivityLog
+    from nexus.config import NexusConfig
+    from nexus.models import MatchResult, MikanGroup, Subject
+    from nexus.services.notifier import Notifier
+    from nexus.services.picker import PickRegistry
+    from nexus.services.scheduler import Scheduler
+    from nexus.services.search import SearchService
+    from nexus.services.subscriptions import SubscriptionService
+    from nexus.services.watchlist import WatchlistService
+    from nexus.services.webhook import WebhookService
+    from nexus.store import Store
+
+    store = Store(tmp_path / "test.db")
+    await store.initialize()
+    series = Subject(101, "日落列车", total_episodes=12, platform="TV")
+    match = MatchResult(
+        subject=series, mikan_id="80", mikan_rss="https://example.org/RSS/Bangumi?bangumiId=80"
+    )
+    hub = NS(
+        bangumi=NS(
+            subject=AsyncMock(return_value=series),
+            search=AsyncMock(return_value=[series]),
+            public_user=AsyncMock(return_value={"username": "uno", "nickname": "山海", "id": 789}),
+            public_collections=AsyncMock(return_value=[]),
+            episodes=AsyncMock(return_value=[]),
+            next_episode=AsyncMock(return_value=None),
+            sequels=AsyncMock(return_value=[]),
+        ),
+        mikan=NS(
+            subject_id=AsyncMock(return_value=101),
+            groups=AsyncMock(
+                return_value=[MikanGroup(901, "小风字幕"), MikanGroup(902, "云端压制")]
+            ),
+        ),
+        rss=NS(poll=AsyncMock(return_value=[]), probe=AsyncMock(return_value=(True, "ok", 1))),
+        bangumi_data=NS(by_bangumi_id=AsyncMock(return_value=None)),
+    )
+    deps = NS(
+        store=store,
+        hub=hub,
+        conf=NexusConfig(
+            card_renderer="text",
+            persona_reply_enabled=False,
+            enable_cross_match=False,
+            show_watch_text=False,
+            webhook_enabled=True,
+            send_max_retries=1,
+            mikan_base="https://example.org",
+        ),
+        activity=ActivityLog(),
+        picker=PickRegistry(),
+        context=NS(send_message=AsyncMock(return_value=True)),
+        http=NS(data_uris=AsyncMock(return_value={})),
+        engine=NS(render=AsyncMock(return_value=None)),
+        matcher=NS(
+            by_title=AsyncMock(return_value=match),
+            enrich=AsyncMock(return_value=match),
+            next_air_label=lambda m: "",
+            all_links=lambda m: [],
+        ),
+    )
+    search = SearchService(deps)
+    notifier = Notifier(deps)
+    subs = SubscriptionService(deps)
+    watch = WatchlistService(deps, search)
+    scheduler = Scheduler(
+        deps, search=search, subscriptions=subs, notifier=notifier, watchlist=watch
+    )
+    hook = WebhookService(deps, notifier=notifier, watchlist=watch)
+    try:
+        yield NS(
+            d=deps,
+            db=store,
+            watch=watch,
+            sub=subs,
+            s=scheduler,
+            n=notifier,
+            hook=hook,
+            p=scheduler.personal,
+            t=scheduler.tracking,
+            a="main:GroupMessage:1",
+            b="main:GroupMessage:2",
+            send=deps.context.send_message,
+            h=hub,
+        )
+    finally:
+        await scheduler.stop()
+        await store.close()

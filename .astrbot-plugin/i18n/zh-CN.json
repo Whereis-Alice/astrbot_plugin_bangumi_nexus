@@ -1,343 +1,411 @@
 {
   "metadata": {
     "display_name": "我的番剧",
-    "short_desc": "42 条指令 + Dashboard 面板的一站式番剧助手：查番、追番、订阅、播报、抽番。",
-    "desc": "把 Bangumi、bangumi-data、anime1.me、长门番堂、AGE 动漫、萌娘百科、Mikan 与 RSSHub 汇成一份跨源番剧索引：条目搜索与每日放送、季度新番表、追番清单与进度、RSS / Mikan 订阅推送、每日新番播报（可走 AstrBot 人格转述）、随机抽番、本地 ani-rss 订阅同步与 AutoBangumi Webhook 接入，全部配六套高级卡片主题与 Dashboard 管理页。"
+    "short_desc": "按群管理追番、资源订阅与下载提醒，在群里同步 Bangumi 个人进度与周报。",
+    "desc": "查番、放送日历、今日追番表、个人待看与周报、字幕组选源、下载入库通知、随机抽番和群管理工作台。"
   },
   "config": {
-    "card_theme": {
-      "description": "卡片默认主题",
-      "hint": "所有卡片（日历 / 条目 / 追番 / 更新 / 抽番 / 帮助）共用这套配色，聊天里也能用「番剧主题 樱绯」临时切换。",
-      "labels": [
-        "午夜霓虹 Midnight",
-        "极光 Aurora",
-        "樱绯 Sakura",
-        "蓝图 Blueprint",
-        "素笺 Paper",
-        "落日 Sunset"
-      ]
-    },
-    "card_renderer": {
-      "description": "卡片渲染方式",
-      "hint": "auto = AstrBot 无头浏览器 → Pillow 本地绘制 → t2i 文字转图 → 纯文本，逐级兜底；选 text 表示永远只发文字。",
-      "labels": [
-        "auto 逐级兜底（推荐）",
-        "html 无头浏览器渲染",
-        "raster Pillow 本地绘制",
-        "t2i AstrBot 文字转图",
-        "text 只发纯文本"
-      ]
-    },
-    "card_width": {
-      "description": "卡片渲染宽度（像素）",
-      "hint": "760~1200。太窄会挤，太宽在手机上要缩放。"
-    },
-    "notify_character_limit": {
-      "description": "推送卡片主角人数上限",
-      "hint": "RSS 单番和 Webhook 通知附带简介、制作信息和主角介绍。默认最多 3 人，可填 0~6；0 关闭角色区但保留其他资料。仅展示 Bangumi 标为主角的人物，缺失资料自动略过。"
-    },
-    "bangumi_access_token": {
-      "description": "Bangumi Access Token",
-      "hint": "留空也能用（只读接口不强制）。在 https://next.bgm.tv/demo/access-token 生成后填入可提高配额、减少 429。"
-    },
-    "user_agent": {
-      "description": "自定义 User-Agent",
-      "hint": "留空使用插件内置 UA。Bangumi 官方要求 UA 里带上应用标识。"
-    },
-    "proxy": {
-      "description": "HTTP / SOCKS 代理",
-      "hint": "形如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080。留空表示直连。"
-    },
-    "http_timeout_seconds": {
-      "description": "单次网络请求超时（秒）"
-    },
-    "http_max_retries": {
-      "description": "网络请求重试次数",
-      "hint": "指数退避重试，只对超时 / 5xx / 429 生效。"
-    },
-    "cache_ttl_minutes": {
-      "description": "数据源缓存时长（分钟）",
-      "hint": "日历、季度表、番剧列表等慢变数据的内存缓存时长，0 表示不缓存。"
-    },
-    "max_concurrency": {
-      "description": "并发请求上限",
-      "hint": "抓封面、批量查条目时同时最多几个请求，调太高容易被限流。"
-    },
-    "search_max_results": {
-      "description": "搜索最多返回条数"
-    },
-    "enable_cross_match": {
-      "description": "启用跨源信息聚合",
-      "hint": "开启后一张卡里同时给出 Bangumi 评分、放送时间、anime1 在线观看、長門番堂 制作组与声优、Mikan RSS 地址。关闭则只查 Bangumi，更快。"
-    },
-    "translate_summary": {
-      "description": "日文简介自动翻译成中文",
-      "hint": "借用 AstrBot 已配置的 LLM 供应商翻译，会消耗 token。"
-    },
-    "translate_provider_id": {
-      "description": "翻译使用的 LLM 供应商",
-      "hint": "留空则使用当前会话正在用的供应商。"
-    },
-    "long_reply_as_card": {
-      "description": "长文本回复自动转成卡片",
-      "hint": "超过 200 字或含多行的回复改用图片发送，避免刷屏。"
-    },
-    "show_watch_text": {
-      "description": "附带文本链接",
-      "hint": "在卡片外附上可点击的观看入口、Bangumi 条目及资源详情。适用于查番、加入追番、抽番和更新通知；图片内不显示网址。关闭后不自动附带链接，仍可用 /在线观看 主动查询。"
-    },
-    "push_enabled": {
-      "description": "启用每日新番播报",
-      "hint": "每天定时把「今日放送」卡片推给下面配置的目标会话。"
-    },
-    "push_time": {
-      "description": "每日播报时间",
-      "hint": "24 小时制 HH:MM，可用英文逗号写多个时间点，例如 08:30,20:00。按 Bot 所在机器的本地时区。"
-    },
-    "push_targets": {
-      "description": "播报目标会话（UMO）",
-      "hint": "填写完整会话标识，形如 aiocqhttp:GroupMessage:123456。也可以直接在群里发「日历订阅 开」让本群自助订阅。"
-    },
-    "push_max_items": {
-      "description": "播报卡片最多列出的番剧数"
-    },
-    "push_sort_by": {
-      "description": "播报排序依据",
-      "labels": [
-        "按 Bangumi 评分",
-        "按在看人数",
-        "按放送时间",
-        "按名称"
-      ]
-    },
-    "push_sort_order": {
-      "description": "播报排序方向",
-      "labels": [
-        "降序（高的在前）",
-        "升序（低的在前）"
-      ]
-    },
-    "push_min_score": {
-      "description": "播报评分下限",
-      "hint": "低于该评分的番剧不进播报；0 表示不过滤。新番前期常常没有评分，设太高会漏。"
-    },
-    "push_min_doing": {
-      "description": "播报在看人数下限",
-      "hint": "0 表示不过滤。"
-    },
-    "push_only_watchlist": {
-      "description": "每日播报只播我追的番",
-      "hint": "开启后，每日新番播报只保留出现在本会话追番表里的番，其余一律不列。适合「只想看自己在追的」；关闭则播当天全部新番。追番表为空时会跳过播报而不是发空卡。"
-    },
-    "persona_reply_enabled": {
-      "description": "通知走 AstrBot 人格转述",
-      "hint": "开启后新番播报 / RSS 更新 / Webhook 通知会先让当前人格用自己的口吻说一句，再附上卡片一起发送。插件只提供任务指令，人格由 AstrBot 自身配置决定。"
-    },
-    "persona_id": {
-      "description": "转述用的人格",
-      "hint": "指定用哪个人格转述新番通知。留空则跟随目标会话当前的默认人格；两者都取不到时只发卡片。"
-    },
-    "persona_provider_id": {
-      "description": "人格转述使用的 LLM 供应商",
-      "hint": "留空则使用目标会话当前正在用的供应商；取不到时自动跳过转述、只发卡片。"
-    },
-    "persona_instruction": {
-      "description": "人格转述任务指令",
-      "hint": "只写「要做什么」，不要在这里定义人格 —— 语气与人设由 AstrBot 的人格设置决定。"
-    },
-    "persona_max_chars": {
-      "description": "人格转述最长字数",
-      "hint": "超出会截断，防止人格发挥过头把卡片挤到看不见。"
-    },
-    "persona_fallback_line": {
-      "description": "转述失败时用兜底文案填「播报」位",
-      "hint": "人格调用会重试一次；两次都失败（模型限流、网关抖动）时用一句固定文案顶上，保证卡片版式一致。关闭则失败时那一段留空。"
-    },
-    "rss_enabled": {
-      "description": "启用 RSS 订阅轮询"
-    },
-    "rss_interval_minutes": {
-      "description": "RSS 轮询间隔（分钟）",
-      "hint": "最小 5 分钟。Mikan / RSSHub 都不喜欢被高频打，15~30 分钟足够。"
-    },
-    "rss_max_items_per_poll": {
-      "description": "单次轮询每个订阅最多推送条数",
-      "hint": "防止某个源一次吐出几十条时刷屏，超出的只记录不推送。"
-    },
-    "rss_first_poll_silent": {
-      "description": "新订阅首次轮询不推送历史",
-      "hint": "强烈建议开启：否则刚订阅就会把整个 RSS 历史全推一遍。"
-    },
-    "rss_pick_source": {
-      "description": "只给番名时先让用户挑字幕组",
-      "hint": "开启后「/sub 番名」会先列出 Mikan 上收录该番的字幕组，回复序号才真正订阅，避免一次收下所有组的重复推送；关闭则沿用关键词搜索源。"
-    },
-    "rss_history_days": {
-      "description": "推送去重记录保留天数"
-    },
-    "rss_auto_progress": {
-      "description": "RSS 推送时自动回填追番进度",
-      "hint": "字幕组发布第 N 集并推送成功后，自动把追番表里对应那部的进度推到第 N 集。只往前推、不超过总集数、一部番只认标题最接近的那条记录；已弃坑的不动。"
-    },
-    "global_excludes": {
-      "description": "全局排除项",
-      "hint": "所有会话无条件生效，写在这里就不用每个群再设一遍。可以填预设名（简体 / 繁体 / 720p / Baha …，清单见「/sub_exclude preset」）或任意关键词，命中标题任意位置就跳过那一条。会话级排除项叠加在它之上。"
-    },
-    "rss_episode_dedup": {
-      "description": "同一集只推一个版本",
-      "hint": "同一个字幕组常把同一集从 Baha / ABEMA / CR / B-Global 各压一版，再各出简体 / 繁体、1080p / 720p，一集能刷四到六条。开启后同一集只按「同集优选顺序」推一条，其余静默跳过；修订版（如 01v2）优先于原版。认不出集数的发布（剧场版、合集、公告）不受影响。要注意归并是「先到先得」：跨天发布时先到哪个片源就推哪个，想锁定某个片源请用排除项。"
-    },
-    "rss_episode_dedup_window_hours": {
-      "description": "同集归并的跨轮次时间窗（小时）",
-      "hint": "同一集的四个片源发布日期常常跨天（实测能差一到五天）。只在单次轮询内归并的话，先到的当轮推走，后到的下一轮又被当成新条目再推一次。开着这个窗口后，某一集推过之后，窗口内再到的同集其它版本会被静默跳过；「01v2」 这类修订版仍然照推。0 = 关闭，只在单次轮询内归并；建议 48。"
-    },
-    "rss_episode_prefer": {
-      "description": "同集归并的优先顺序",
-      "hint": "越靠前权重越高，只在「同一集只推一个版本」开启时生效。可用标记：简体 / 繁体 / 简繁 / 2160p / 1080p / 720p / Baha / ABEMA / CR / B-Global / 内嵌 / 外挂 / MKV / MP4 等。"
-    },
-    "rsshub_base": {
-      "description": "RSSHub 实例地址",
-      "hint": "用于把 /rsshub 路由补全成完整地址。自建实例更稳定。"
-    },
-    "mikan_base": {
-      "description": "Mikan Project 地址",
-      "hint": "用于生成单番 RSS。国内访问不畅时可改成镜像域名。"
-    },
-    "webhook_enabled": {
-      "description": "启用下载器 Webhook 接收",
-      "hint": "开启后暴露一个 HTTP 接口，ani-rss、AutoBangumi 等下载器可以把「开始下载 / 下载完成 / 缺集 / 订阅完结」等事件推过来。ani-rss 的中文动作名与 emoji 都能识别。"
-    },
-    "webhook_path": {
-      "description": "Webhook 路径",
-      "hint": "完整地址是 http(s)://<你的AstrBot>/api/<这里的路径>。"
-    },
-    "webhook_token": {
-      "description": "Webhook 校验令牌",
-      "hint": "留空表示不校验（不推荐）。填写后请求必须带 X-Webhook-Token 头且完全一致。"
-    },
-    "webhook_notify_watchers": {
-      "description": "只推给追番表里有这部番的会话",
-      "hint": "开启后，除固定推送目标外，追番表里收录了该番剧的会话也会收到通知；一台下载器服务多个群时可避免互相刷屏。"
-    },
-    "webhook_auto_progress": {
-      "description": "新集入库时自动推进追番进度",
-      "hint": "收到「下载完成 / 整理入库」事件时，把追番表里对应番剧的进度推到该集。只会往前推，不会回退。和 RSS 链的同名开关（rss_auto_progress）保持一致，默认开启。"
-    },
-    "webhook_auto_watch": {
-      "description": "第一次推过来就自动加入追番表",
-      "hint": "某部番第一次被下载器推过来、而「Webhook 通知目标」的追番表里还没有它时，自动补一条，并在同一次请求里接着回填进度。已经在表里的不会重复添加（含弃坑条目，不会被拉回来）；Bangumi 搜不到时也会建一条只有名字的记录。关掉则必须先手动 /追番 一次，进度才会开始动。"
-    },
-    "webhook_port": {
-      "description": "Webhook 独立监听端口",
-      "hint": "0 表示不开启（此时只走 AstrBot 面板的 /api/plug/ 路由，需要面板登录态）。填 1-65535 会额外起一个只处理 Webhook 的极简 HTTP 服务，供 AutoBangumi 直连；开启时必须同时填写 Webhook Token，否则拒绝启动。"
-    },
-    "webhook_bind": {
-      "description": "Webhook 监听地址",
-      "hint": "独立监听端口绑定的网卡。与下载器同机时建议改成 127.0.0.1，仅本机可访问。"
-    },
-    "webhook_silent_kinds": {
-      "description": "静默事件（只记账不发卡片）",
-      "hint": "列在这里的事件照常推进追番进度，但不发通知卡片。ani-rss 同时勾了「开始下载」和「下载完成」时，把「下载完成」填进来就不会一集刷两条。支持中文动作名或内部标识。"
-    },
-    "webhook_targets": {
-      "description": "Webhook 专用推送目标（UMO）",
-      "hint": "只影响 Webhook 这条链，留空则沿用上面的「播报目标会话」。想把下载通知丢进某个群、又让每日播报留在私聊时填这里。"
-    },
-    "dedup_window_seconds": {
-      "description": "通知去重时间窗（秒）",
-      "hint": "同一条通知在窗口内重复到达只发一次。"
-    },
-    "anime1_enabled": {
-      "description": "启用 anime1.me 在线观看索引",
-      "hint": "提供「在线看」链接与番剧列表。该站为第三方聚合站，链接仅作索引。"
-    },
-    "anime1_refresh_hours": {
-      "description": "anime1 列表刷新时刻",
-      "hint": "整点小时数，英文逗号分隔，例如 1,13,22。留空表示不自动刷新。"
-    },
-    "default_platform_id": {
-      "description": "默认平台适配器 ID",
-      "hint": "Webhook 目标只给了 QQ 号 / 群号时，用它拼出完整会话标识。"
-    },
-    "send_max_retries": {
-      "description": "推送失败重试次数"
-    },
-    "send_retry_delay_seconds": {
-      "description": "推送重试基础延迟（秒）",
-      "hint": "指数退避：第 N 次等待 延迟 × 2^(N-1)。"
-    },
-    "send_concurrency": {
-      "description": "推送并发上限",
-      "hint": "同时最多给几个会话发消息，太高容易触发平台风控。"
-    },
-    "gacha_source": {
-      "description": "抽番数据来源",
-      "hint": "bangumi = Bangumi 每日放送，稳定且带评分；yuc = 長門番堂季度新番表，多了制作组 / 声优 / 题材，但部分机房连不上；auto = 先 bangumi，拿不到再回落 yuc。",
-      "labels": [
-        "auto 先 Bangumi，失败回落长门番堂",
-        "yuc 长门番堂季度新番表",
-        "bangumi Bangumi 每日放送"
-      ]
-    },
-    "webui_enabled": {
-      "description": "启用 Dashboard 管理页面",
-      "hint": "关闭后不注册任何 Web 路由，聊天指令不受影响。"
-    },
-    "webui_theme": {
-      "description": "WebUI 默认主题",
-      "hint": "首次打开页面时使用，之后以页面里选择的主题为准。",
-      "labels": [
-        "午夜霓虹 Midnight",
-        "极光 Aurora",
-        "樱绯 Sakura",
-        "蓝图 Blueprint",
-        "素笺 Paper",
-        "落日 Sunset"
-      ]
-    },
-    "anirss_enabled": {
-      "description": "启用 ani-rss 同步",
-      "hint": "把本地 ani-rss（下载器）里的订阅与下载进度同步进插件的追番表，省得在聊天里一部部「追番」。只读不回写，绝不改动 ani-rss 的配置。"
-    },
-    "anirss_base": {
-      "description": "ani-rss 地址",
-      "hint": "形如 http://192.168.1.10:7789 或 http://127.0.0.1:7789，默认端口 7789。末尾的 /api 可省略，会自动补。AstrBot 与 ani-rss 不在同一台机器时要填局域网/公网可达地址。"
-    },
-    "anirss_api_key": {
-      "description": "ani-rss API Key",
-      "hint": "ani-rss 设置页里的 API Key，优先使用。填了它就不用填账号密码。"
-    },
-    "anirss_username": {
-      "description": "ani-rss 用户名",
-      "hint": "没有 API Key 时的退路：用账号密码登录换 token。"
-    },
-    "anirss_password": {
-      "description": "ani-rss 密码",
-      "hint": "与用户名配套。ani-rss 的登录接口是明文提交，公网暴露时请优先用 API Key 并套 HTTPS。"
-    },
-    "anirss_sync_interval_minutes": {
-      "description": "自动同步间隔（分钟）",
-      "hint": "0 表示不自动同步，只在发「anirss sync」或在 WebUI 点按钮时同步。默认 60 分钟，上限 1440。"
-    },
-    "anirss_sync_targets": {
-      "description": "同步到哪些会话",
-      "hint": "追番表是按会话分开存的，所以必须指明同步进哪个会话，形如 aiocqhttp:GroupMessage:123456。同步结果播报也只发这些会话，不会混进 RSS 更新推送。留空则自动同步不会执行。"
-    },
-    "anirss_sync_watchlist": {
-      "description": "同步成追番记录",
-      "hint": "把 ani-rss 里的每部番写进追番表，并用它的下载集数回填进度（只往前推）。关掉就只做连接与查看，不落库。"
-    },
-    "anirss_sync_subscriptions": {
-      "description": "同时建立 RSS 订阅",
-      "hint": "默认关闭。ani-rss 自己已经在轮询这些 RSS 了，再让插件订阅一遍会收到重复通知；只有在「下载归 ani-rss、通知归 AstrBot」时才建议开。"
-    },
-    "anirss_notify_on_change": {
-      "description": "同步有变化时播报",
-      "hint": "新增追番、进度前进或有条目失联时，往上面的目标会话发一张同步账目卡。没变化时静默。"
-    },
-    "anirss_verify_tls": {
-      "description": "校验 ani-rss 的 HTTPS 证书",
-      "hint": "只有在用自签证书的反代时才需要关掉。走 http:// 时此项无影响。"
+    "tracking": {
+      "description": "群追番与个人记录",
+      "watch_updates_enabled": {
+        "description": "群追番更新提醒",
+        "hint": "按 Bangumi 正片放送记录核对新集。首次只建立基线，可在管理页为各群单独关掉。"
+      },
+      "watch_interval_minutes": {
+        "description": "放送检查间隔（分钟）",
+        "hint": "范围 10–1440。各群共享相同条目的查询结果。"
+      },
+      "sequel_enabled": {
+        "description": "续季提醒",
+        "hint": "仅提醒有明确续集关系的 TV 动画，确认后才加入追番。"
+      },
+      "personal_sync_minutes": {
+        "description": "个人 Bangumi 同步间隔（分钟）",
+        "hint": "仅同步已绑定用户的公开动画收藏。0 表示只手动同步。"
+      },
+      "weekly_time": {
+        "description": "个人周报时间（周一）",
+        "hint": "按北京时间推送上个自然周，仅发到本人明确开启的会话。"
+      }
+    },
+    "rss": {
+      "description": "资源订阅",
+      "rss_enabled": {
+        "description": "启用 RSS 订阅轮询"
+      },
+      "rss_interval_minutes": {
+        "description": "RSS 轮询间隔（分钟）",
+        "hint": "最小 5 分钟。Mikan / RSSHub 都不喜欢被高频打，15~30 分钟足够。"
+      },
+      "rss_pick_source": {
+        "description": "订阅后列出字幕组与压制组",
+        "hint": "番名订阅立即生效，默认全部源。发起人在 3 分钟内回序号可固定一个组。"
+      },
+      "rss_first_poll_silent": {
+        "description": "新订阅首次轮询不推送历史",
+        "hint": "强烈建议开启：否则刚订阅就会把整个 RSS 历史全推一遍。"
+      },
+      "rss_error_notify": {
+        "description": "向群发送订阅故障提示",
+        "hint": "默认只在管理页记下失败，仍会自动重试。关闭时不会发文字、卡片、地址或人格转述。"
+      },
+      "rss_max_items_per_poll": {
+        "description": "单次轮询每个订阅最多推送条数",
+        "hint": "防止某个源一次吐出几十条时刷屏，超出的只记录不推送。"
+      },
+      "global_excludes": {
+        "description": "全局排除项",
+        "hint": "所有订阅共用的排除词，可选简体、繁体、合集、生肉、分辨率、片源或自定义关键词。双语字幕单独用「简繁」。群排除词与订阅规则叠加生效。"
+      },
+      "rss_episode_dedup": {
+        "description": "同一集只推一个版本",
+        "hint": "同一订阅中同集的多个版本合并提醒。选择全部源仍会收集各组发布，想逐条提醒可关闭。"
+      },
+      "rss_episode_prefer": {
+        "description": "同集归并的优先顺序",
+        "hint": "同一轮命中多个版本时优先保留排在前面的特征。跨轮次以先到为准。"
+      },
+      "rss_episode_dedup_window_hours": {
+        "description": "同集归并的跨轮次时间窗（小时）",
+        "hint": "时间窗内相同作品同一集不重复提醒，更高修订版可再推。填 0 只合并同次抓取的发布。"
+      },
+      "rss_history_days": {
+        "description": "推送去重记录保留天数"
+      },
+      "rss_auto_progress": {
+        "description": "记录资源发布进度",
+        "hint": "保存在订阅所属群的资源记录中，不更改群清单或个人已看。"
+      },
+      "mikan_base": {
+        "description": "Mikan Project 地址",
+        "hint": "用于生成单番 RSS。国内访问不畅时可改成镜像域名。"
+      },
+      "rsshub_base": {
+        "description": "RSSHub 实例地址",
+        "hint": "用于把 /rsshub 路由补全成完整地址。自建实例更稳定。"
+      }
+    },
+    "webhook": {
+      "description": "下载与入库通知",
+      "webhook_enabled": {
+        "description": "启用下载器 Webhook 接收",
+        "hint": "开启后暴露一个 HTTP 接口，ani-rss、AutoBangumi 等下载器可以把「开始下载 / 下载完成 / 缺集 / 订阅完结」等事件推过来。ani-rss 的中文动作名与 emoji 都能识别。"
+      },
+      "webhook_targets": {
+        "description": "Webhook 专用推送目标（UMO）",
+        "hint": "独立固定名单，建议填完整会话 ID。留空时只按各群在「下载选片」中明确设置的范围接收，不继承日历目标。"
+      },
+      "webhook_notify_watchers": {
+        "description": "允许按追番清单筛选下载通知",
+        "hint": "在管理页按群选择接收范围。只追番的群默认不接收下载通知。"
+      },
+      "webhook_auto_watch": {
+        "description": "为固定目标补建群追番",
+        "hint": "仅在启用该联动的固定目标中生效。指定作品模式不会扩大清单。"
+      },
+      "webhook_auto_progress": {
+        "description": "记录下载与入库进度",
+        "hint": "分别保留下载与入库状态，不计入个人周报。"
+      },
+      "webhook_silent_kinds": {
+        "description": "静默事件（只记账不发卡片）",
+        "hint": "填动作名或事件标识，如「开始下载」或 download_start。静默事件按设置记录下载或入库，不发卡片，不改已看集数。"
+      },
+      "webhook_path": {
+        "description": "Webhook 路径",
+        "hint": "默认路径为 bangumi_nexus/notify。独立端口使用此路径，面板路由需加 /api/plug/ 前缀。"
+      },
+      "webhook_token": {
+        "description": "Webhook 校验令牌",
+        "hint": "独立端口必须设置令牌。下载器需用 X-Webhook-Token 请求头发送相同的值。"
+      },
+      "webhook_port": {
+        "description": "Webhook 独立监听端口",
+        "hint": "0 关闭独立监听。设置非零端口时请同时填写令牌和监听地址。"
+      },
+      "webhook_bind": {
+        "description": "Webhook 监听地址",
+        "hint": "独立监听端口绑定的网卡。与下载器同机时建议改成 127.0.0.1，仅本机可访问。"
+      },
+      "dedup_window_seconds": {
+        "description": "通知去重时间窗（秒）",
+        "hint": "同一条通知在窗口内重复到达只发一次。"
+      }
+    },
+    "push": {
+      "description": "全站放送日历",
+      "push_enabled": {
+        "description": "启用每日新番播报",
+        "hint": "每天定时把「今日放送」卡片推给下面配置的目标会话。"
+      },
+      "push_time": {
+        "description": "每日播报时间",
+        "hint": "24 小时制 HH:MM，可用英文逗号写多个时间点，例如 08:30,20:00。按 Bot 所在机器的本地时区。"
+      },
+      "push_targets": {
+        "description": "播报目标会话（UMO）",
+        "hint": "填写完整会话标识，形如 aiocqhttp:GroupMessage:123456。也可以直接在群里发「日历订阅 开」让本群自助订阅。"
+      },
+      "push_only_watchlist": {
+        "description": "全站日历只列群追番",
+        "hint": "保留原日历筛选规则。独立的今日追番表请在群管理里设置。"
+      },
+      "push_max_items": {
+        "description": "播报卡片最多列出的番剧数"
+      },
+      "push_sort_by": {
+        "description": "播报排序依据",
+        "labels": [
+          "按 Bangumi 评分",
+          "按在看人数",
+          "按放送时间",
+          "按名称"
+        ]
+      },
+      "push_sort_order": {
+        "description": "播报排序方向",
+        "labels": [
+          "降序（高的在前）",
+          "升序（低的在前）"
+        ]
+      },
+      "push_min_score": {
+        "description": "播报评分下限",
+        "hint": "低于该评分的番剧不进播报；0 表示不过滤。新番前期常常没有评分，设太高会漏。"
+      },
+      "push_min_doing": {
+        "description": "播报在看人数下限",
+        "hint": "0 表示不过滤。"
+      }
+    },
+    "render": {
+      "description": "卡片与管理页",
+      "card_theme": {
+        "description": "卡片默认主题",
+        "hint": "保留经典主题，书影、银幕与站台另有独立排版。可在管理页按群覆盖。",
+        "labels": [
+          "午夜霓虹 Midnight",
+          "极光 Aurora",
+          "樱绯 Sakura",
+          "蓝图 Blueprint",
+          "素笺 Paper",
+          "落日 Sunset",
+          "书影 Folio",
+          "银幕 Cinema",
+          "站台 Transit"
+        ]
+      },
+      "card_renderer": {
+        "description": "卡片渲染方式",
+        "hint": "auto = AstrBot 无头浏览器 → Pillow 本地绘制 → t2i 文字转图 → 纯文本，逐级兜底；选 text 表示永远只发文字。",
+        "labels": [
+          "auto 逐级兜底（推荐）",
+          "html 无头浏览器渲染",
+          "raster Pillow 本地绘制",
+          "t2i AstrBot 文字转图",
+          "text 只发纯文本"
+        ]
+      },
+      "card_width": {
+        "description": "卡片渲染宽度（像素）",
+        "hint": "760~1200。太窄会挤，太宽在手机上要缩放。"
+      },
+      "compact_notices": {
+        "description": "精简通知",
+        "hint": "更新通知优先展示作品和集数，省略剧情、角色与制作信息。查番详情不受影响。"
+      },
+      "notify_character_limit": {
+        "description": "推送卡片主角人数上限",
+        "hint": "关闭精简通知后，作品详情最多显示的主角人数。可填 0–6，0 不显示主角。"
+      },
+      "show_watch_text": {
+        "description": "附带文本链接",
+        "hint": "在卡片外附上可点击的观看入口、Bangumi 条目及资源详情。适用于查番、加入追番、抽番和更新通知；图片内不显示网址。关闭后不自动附带链接，仍可用 /在线观看 主动查询。"
+      },
+      "long_reply_as_card": {
+        "description": "长文本回复自动转成卡片",
+        "hint": "超过 200 字或含多行的回复改用图片发送，避免刷屏。"
+      },
+      "webui_enabled": {
+        "description": "启用 Dashboard 管理页面",
+        "hint": "关闭后不注册任何 Web 路由，聊天指令不受影响。"
+      },
+      "webui_theme": {
+        "description": "WebUI 默认主题",
+        "hint": "首次打开页面时使用，之后以页面里选择的主题为准。",
+        "labels": [
+          "午夜霓虹 Midnight",
+          "极光 Aurora",
+          "樱绯 Sakura",
+          "蓝图 Blueprint",
+          "素笺 Paper",
+          "落日 Sunset",
+          "书影 Folio",
+          "银幕 Cinema",
+          "站台 Transit"
+        ]
+      }
+    },
+    "persona": {
+      "description": "人格与翻译",
+      "persona_reply_enabled": {
+        "description": "通知走 AstrBot 人格转述",
+        "hint": "开启后新番播报 / RSS 更新 / Webhook 通知会先让当前人格用自己的口吻说一句，再附上卡片一起发送。插件只提供任务指令，人格由 AstrBot 自身配置决定。"
+      },
+      "persona_id": {
+        "description": "转述用的人格",
+        "hint": "指定用哪个人格转述新番通知。留空则跟随目标会话当前的默认人格；两者都取不到时只发卡片。"
+      },
+      "persona_provider_id": {
+        "description": "人格转述供应商（按顺序回退）",
+        "hint": "多选，按列表顺序尝试。留空跟随会话，可在插件管理页调整顺序。"
+      },
+      "persona_instruction": {
+        "description": "人格转述任务指令",
+        "hint": "只写「要做什么」，不要在这里定义人格 —— 语气与人设由 AstrBot 的人格设置决定。"
+      },
+      "persona_max_chars": {
+        "description": "人格转述最长字数",
+        "hint": "超出会截断，防止人格发挥过头把卡片挤到看不见。"
+      },
+      "persona_fallback_line": {
+        "description": "转述失败时用兜底文案填「播报」位",
+        "hint": "人格调用会重试一次；两次都失败（模型限流、网关抖动）时用一句固定文案顶上，保证卡片版式一致。关闭则失败时那一段留空。"
+      },
+      "translate_summary": {
+        "description": "日文简介自动翻译成中文",
+        "hint": "借用 AstrBot 已配置的 LLM 供应商翻译，会消耗 token。"
+      },
+      "translate_provider_id": {
+        "description": "简介翻译供应商（按顺序回退）",
+        "hint": "多选，按列表顺序尝试。全部失败时保留原文。"
+      },
+      "llm_timeout_seconds": {
+        "description": "单个供应商等待时间（秒）",
+        "hint": "超时、异常、空回复或集数不符时依次尝试下一家。"
+      }
+    },
+    "search": {
+      "description": "条目与站点",
+      "bangumi_access_token": {
+        "description": "Bangumi Access Token",
+        "hint": "留空也能用（只读接口不强制）。在 https://next.bgm.tv/demo/access-token 生成后填入可提高配额、减少 429。"
+      },
+      "search_max_results": {
+        "description": "搜索最多返回条数"
+      },
+      "enable_cross_match": {
+        "description": "启用跨源信息聚合",
+        "hint": "开启后一张卡里同时给出 Bangumi 评分、放送时间、anime1 在线观看、長門番堂 制作组与声优、Mikan RSS 地址。关闭则只查 Bangumi，更快。"
+      },
+      "gacha_source": {
+        "description": "抽番数据来源",
+        "hint": "bangumi = Bangumi 每日放送，稳定且带评分；yuc = 長門番堂季度新番表，多了制作组 / 声优 / 题材，但部分机房连不上；auto = 先 bangumi，拿不到再回落 yuc。",
+        "labels": [
+          "auto 先 Bangumi，失败回落长门番堂",
+          "yuc 长门番堂季度新番表",
+          "bangumi Bangumi 每日放送"
+        ]
+      },
+      "anime1_enabled": {
+        "description": "启用 anime1.me 在线观看索引",
+        "hint": "提供「在线看」链接与番剧列表。该站为第三方聚合站，链接仅作索引。"
+      },
+      "anime1_refresh_hours": {
+        "description": "anime1 列表刷新时刻",
+        "hint": "整点小时数，英文逗号分隔，例如 1,13,22。留空表示不自动刷新。"
+      }
+    },
+    "anirss": {
+      "description": "ani-rss 同步",
+      "anirss_enabled": {
+        "description": "启用 ani-rss 同步",
+        "hint": "定时只读获取 ani-rss 的订阅和下载记录。目标按下方名单配置，手动同步仅作用于当前群。"
+      },
+      "anirss_base": {
+        "description": "ani-rss 地址",
+        "hint": "形如 http://192.168.1.10:7789 或 http://127.0.0.1:7789，默认端口 7789。末尾的 /api 可省略，会自动补。AstrBot 与 ani-rss 不在同一台机器时要填局域网/公网可达地址。"
+      },
+      "anirss_api_key": {
+        "description": "ani-rss API Key",
+        "hint": "ani-rss 设置页里的 API Key，优先使用。填了它就不用填账号密码。"
+      },
+      "anirss_username": {
+        "description": "ani-rss 用户名",
+        "hint": "没有 API Key 时的退路：用账号密码登录换 token。"
+      },
+      "anirss_password": {
+        "description": "ani-rss 密码",
+        "hint": "与用户名配套。ani-rss 的登录接口是明文提交，公网暴露时请优先用 API Key 并套 HTTPS。"
+      },
+      "anirss_sync_interval_minutes": {
+        "description": "自动同步间隔（分钟）",
+        "hint": "0 表示不自动同步，只在发「anirss sync」或在 WebUI 点按钮时同步。默认 60 分钟，上限 1440。"
+      },
+      "anirss_sync_targets": {
+        "description": "同步到哪些会话",
+        "hint": "追番表是按会话分开存的，所以必须指明同步进哪个会话，形如 aiocqhttp:GroupMessage:123456。同步结果播报也只发这些会话，不会混进 RSS 更新推送。留空则自动同步不会执行。"
+      },
+      "anirss_sync_watchlist": {
+        "description": "同步成追番记录",
+        "hint": "补建本群缺少的作品，单独记录下载进度。已有群进度、个人已看和弃坑状态均保留。"
+      },
+      "anirss_sync_subscriptions": {
+        "description": "同时建立 RSS 订阅",
+        "hint": "默认关闭。ani-rss 自己已经在轮询这些 RSS 了，再让插件订阅一遍会收到重复通知；只有在「下载归 ani-rss、通知归 AstrBot」时才建议开。"
+      },
+      "anirss_notify_on_change": {
+        "description": "同步有变化时播报",
+        "hint": "本群新增作品、建订阅或下载记录变化时发送汇总。"
+      },
+      "anirss_verify_tls": {
+        "description": "校验 ani-rss 的 HTTPS 证书",
+        "hint": "只有在用自签证书的反代时才需要关掉。走 http:// 时此项无影响。"
+      }
+    },
+    "delivery": {
+      "description": "消息投递与重试",
+      "default_platform_id": {
+        "description": "默认平台适配器 ID",
+        "hint": "Webhook 目标只给了 QQ 号 / 群号时，用它拼出完整会话标识。"
+      },
+      "send_max_retries": {
+        "description": "推送失败重试次数"
+      },
+      "send_retry_delay_seconds": {
+        "description": "推送重试基础延迟（秒）",
+        "hint": "指数退避：第 N 次等待 延迟 × 2^(N-1)。"
+      },
+      "send_concurrency": {
+        "description": "推送并发上限",
+        "hint": "同时最多给几个会话发消息，太高容易触发平台风控。"
+      }
+    },
+    "network": {
+      "description": "网络与缓存",
+      "user_agent": {
+        "description": "自定义 User-Agent",
+        "hint": "留空使用插件内置 UA。Bangumi 官方要求 UA 里带上应用标识。"
+      },
+      "proxy": {
+        "description": "HTTP / SOCKS 代理",
+        "hint": "形如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080。留空表示直连。"
+      },
+      "http_timeout_seconds": {
+        "description": "单次网络请求超时（秒）"
+      },
+      "http_max_retries": {
+        "description": "网络请求重试次数",
+        "hint": "指数退避重试，只对超时 / 5xx / 429 生效。"
+      },
+      "cache_ttl_minutes": {
+        "description": "数据源缓存时长（分钟）",
+        "hint": "日历、季度表、番剧列表等慢变数据的内存缓存时长，0 表示不缓存。"
+      },
+      "max_concurrency": {
+        "description": "并发请求上限",
+        "hint": "抓封面、批量查条目时同时最多几个请求，调太高容易被限流。"
+      }
     }
   },
   "pages": {

@@ -262,6 +262,84 @@ class BangumiSource:
             headers["Authorization"] = f"Bearer {self._token}"
         return headers
 
+    async def public_user(self, username: str) -> dict[str, Any]:
+        """群成员只读公开资料，不借用插件维护者的 Bangumi 令牌。"""
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", username):
+            raise ValueError("仅填写 Bangumi 的公开用户名或主页地址，不要发送令牌。")
+        raw = await self._http.fetch_json(
+            f"{BANGUMI_API}/v0/users/{username}",
+            headers={"Accept": "application/json"},
+            cache_key=f"bgm:public:user:{username}",
+            ttl=60,
+        )
+        if not isinstance(raw, dict) or not raw.get("id"):
+            raise ValueError("找不到公开主页。已设置用户名的账号请填写用户名。")
+        return {
+            "id": int(raw["id"]),
+            "username": str(raw.get("username") or raw["id"]),
+            "nickname": str(raw.get("nickname") or raw["id"])[:80],
+        }
+
+    async def public_collections(self, username: str) -> list[dict[str, Any]]:
+        """分页完整读取后才交给调用端提交；中间页失败不会误删或激增周报。"""
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", username):
+            raise ValueError("用户名格式不正确")
+        offset = 0
+        rows = {}
+        total = None
+        while total is None or offset < total:
+            raw = await self._http.fetch_json(
+                f"{BANGUMI_API}/v0/users/{username}/collections",
+                headers={"Accept": "application/json"},
+                params={"subject_type": 2, "limit": 50, "offset": offset},
+                cache_key=f"bgm:public:collections:{username}:{offset}",
+                ttl=0,
+            )
+            if (
+                not isinstance(raw, dict)
+                or not isinstance(raw.get("data"), list)
+                or "total" not in raw
+            ):
+                raise ValueError("未取得完整的收藏数据")
+            if total is None:
+                total = int(raw["total"])
+            if (
+                total < 0
+                or total != int(raw["total"])
+                or offset + len(raw["data"]) > total
+                or (not raw["data"] and offset < total)
+            ):
+                raise ValueError("同步期间收藏发生变化，请稍后重试")
+            for item in raw["data"]:
+                if not isinstance(item, dict) or not item.get("subject_id"):
+                    raise ValueError("收藏条目不完整")
+                sid = int(item["subject_id"])
+                if sid <= 0 or "ep_status" not in item or item.get("ep_status") is None:
+                    raise ValueError("公开收藏缺少已看集数，保留原记录")
+                if sid in rows:
+                    raise ValueError("分页期间收藏顺序已变化，请稍后重试")
+                rows[sid] = item
+            offset += len(raw["data"])
+            if offset < total:
+                await asyncio.sleep(0.15)
+        return [i for i in rows.values() if not i.get("private") and i.get("subject_type", 2) == 2]
+
+    async def sequels(self, subject_id: int) -> list[Subject]:
+        """只接受 Bangumi 明确声明的动画续集，另查平台排除剧场版和 OVA。"""
+        rows = await self._http.fetch_json(
+            f"{BANGUMI_API}/v0/subjects/{subject_id}/subjects",
+            headers=self._headers(),
+            cache_key=f"bgm:related:{subject_id}",
+            ttl=86400,
+        )
+        result = []
+        for row in rows or []:
+            if row.get("type") == 2 and row.get("relation") == "续集" and row.get("id"):
+                subject = await self.subject(int(row["id"]))
+                if subject and subject.platform.upper() == "TV" and subject.air_date:
+                    result.append(subject)
+        return result
+
     async def calendar(self) -> list[CalendarDay]:
         """每日放送。返回固定 7 天，缺的那天给空 items 而不是漏掉。"""
 
@@ -443,26 +521,39 @@ class BangumiSource:
 
         return tuple(await asyncio.gather(*(profile(item) for item in selected)))
 
-    async def episodes(self, subject_id: int, *, limit: int = 100) -> list[Episode]:
+    async def episodes(
+        self, subject_id: int, *, limit: int = 100, recent: bool = False
+    ) -> list[Episode]:
         """正片分集（type=0）。
 
         「sort」 和 「ep」 一起留下 —— 年番续季里这两个数不是一回事，
         字幕组按前者命名、观众按后者数集，详见 「Episode」 的注释。
         """
 
-        try:
-            raw = await self._http.fetch_json(
+        async def page(offset: int) -> dict:
+            return await self._http.fetch_json(
                 f"{BANGUMI_API}/v0/episodes",
                 headers=self._headers(),
                 params={
                     "subject_id": int(subject_id),
                     "type": 0,
                     "limit": max(1, min(200, limit)),
-                    "offset": 0,
+                    "offset": offset,
                 },
-                cache_key=f"bgm:eps:{subject_id}:{limit}",
+                cache_key=f"bgm:eps:{subject_id}:{limit}:{offset}:{recent}",
+                ttl=300 if recent else None,
             )
+
+        try:
+            raw = await page(0)
+            if recent and isinstance(raw, dict):
+                total = int(raw.get("total") or 0)
+                count = len(raw.get("data") or [])
+                if total > count and count > 0:
+                    raw = await page(total - count)
         except FetchError:
+            if recent:
+                raise
             return []
         data = raw.get("data") if isinstance(raw, dict) else None
         episodes: list[Episode] = []
@@ -489,7 +580,9 @@ class BangumiSource:
 
         import datetime as _dt
 
-        stamp = today or _dt.date.today().isoformat()
+        from ..journal import CST
+
+        stamp = today or _dt.datetime.now(CST).date().isoformat()
         for episode in await self.episodes(subject_id):
             if episode.airdate and episode.airdate >= stamp:
                 return episode

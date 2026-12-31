@@ -17,17 +17,22 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+from typing import Any
 
 from astrbot.api import logger
 
-from ..models import Notification
+from ..journal import CST
 from .anirss import AniRssSyncService
 from .base import PREF_DAILY, Deps
+from .delivery import drain
 from .notifier import Notifier
+from .personal import PersonalService
 from .search import SearchService
 from .subscriptions import SubscriptionService
-from .watchlist import WatchlistService, backfill_progress
+from .tracking import Tracking
+from .watchlist import WatchlistService
 
 # 错过的触发时刻，落后不超过这个秒数就补跑；再久就当这一轮作废，
 # 免得笔记本合盖一整天、开盖瞬间被十几条播报糊脸。
@@ -41,8 +46,7 @@ TICK_TIMEOUT_SECONDS = 300
 class Scheduler:
     """插件里唯一的后台循环。
 
-    刻意只开一个 task：三件定时活儿（播报 / 轮询 / anime1 刷新）都是轻量 IO，
-    串在同一分钟里跑完比开三个循环更好观测，也不会互相抢 HTTP 连接池。
+    统一时钟触发各项任务。不同任务独立运行，同一任务不会重叠，卸载时统一取消。
     """
 
     def __init__(
@@ -61,6 +65,12 @@ class Scheduler:
         self._notifier = notifier
         self._watchlist = watchlist
         self._anirss = anirss
+        self.tracking = Tracking(deps)
+        self.personal = PersonalService(deps, search)
+        self._jobs: dict[str, asyncio.Task[None]] = {}
+        self._next_watch: datetime | None = None
+        self._next_personal: datetime | None = None
+        self._next_sequel: datetime | None = None
         self._task: asyncio.Task[None] | None = None
         self._last_tick: datetime | None = None
         self._next_rss: datetime | None = None
@@ -86,13 +96,11 @@ class Scheduler:
         """停止循环并等它真正退出，避免卸载后还有请求在飞。"""
         task = self._task
         self._task = None
-        if task is None or task.done():
-            return
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            pass
+        active = [t for t in (task, *self._jobs.values()) if t is not None and not t.done()]
+        for pending in active:
+            pending.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        self._jobs.clear()
         self._deps.activity.info("scheduler", "调度器已停止")
 
     @property
@@ -107,7 +115,7 @@ class Scheduler:
         # 等到下一个整分钟再开始，日志也更干净。
         while True:
             await self._sleep_to_next_minute()
-            now = datetime.now()
+            now = datetime.now(CST)
             previous = self._last_tick
             self._last_tick = now
             try:
@@ -132,20 +140,49 @@ class Scheduler:
         now = time.time()
         await asyncio.sleep(60.0 - (now % 60.0) + 0.5)
 
+    def _launch(self, key: str, worker: Callable[[], Awaitable[Any]]) -> None:
+        """独立任务互不阻塞。相同任务的上一轮没结束就不重复启动。"""
+        if key in self._jobs and not self._jobs[key].done():
+            return
+
+        async def guarded() -> None:
+            try:
+                await asyncio.wait_for(worker(), timeout=TICK_TIMEOUT_SECONDS)
+            except Exception as error:  # noqa: BLE001
+                self._errors += 1
+                self._deps.activity.error("scheduler", f"{key} 本轮失败 · {type(error).__name__}")
+
+        self._jobs[key] = asyncio.create_task(guarded(), name=f"nexus-{key}")
+
     async def _tick(self, now: datetime, previous: datetime | None) -> None:
         conf = self._deps.conf
+        self._launch("queue", lambda: drain(self._deps, self._notifier))
+        self._launch("today", lambda: self.tracking.daily(now, self._notifier))
+        if conf.watch_updates_enabled and (not self._next_watch or now >= self._next_watch):
+            self._next_watch = now + timedelta(minutes=conf.watch_interval_minutes)
+            self._launch("airing", lambda: self.tracking.poll(now, self._notifier))
+        if conf.sequel_enabled and (not self._next_sequel or now >= self._next_sequel):
+            self._next_sequel = now + timedelta(hours=24)
+            self._launch("sequel", lambda: self.tracking.sequels(now))
+        if (
+            not self._next_personal
+            or now >= self._next_personal
+            or now.strftime("%H:%M") == conf.weekly_time
+        ):
+            self._next_personal = now + timedelta(minutes=5)
+            self._launch("personal", lambda: self.personal.tick(now, self._notifier))
         if conf.push_enabled and self._due_slots(now, previous, conf.push_times):
-            await self.run_daily()
+            self._launch("calendar", self.run_daily)
         if conf.rss_enabled:
             if self._next_rss is None or now >= self._next_rss:
                 self._next_rss = now + timedelta(minutes=max(1, conf.rss_interval_minutes))
-                await self.run_rss()
+                self._launch("rss", self.run_rss)
         elif self._next_rss is not None:
             self._next_rss = None
         if conf.anime1_enabled:
             hours = tuple(f"{hour:02d}:00" for hour in conf.anime1_refresh_hours)
             if self._due_slots(now, previous, hours):
-                await self.refresh_anime1()
+                self._launch("anime1", self.refresh_anime1)
         # ani-rss 同步走间隔而不是固定时刻：它是「跟本地下载器对齐」，
         # 越接近实时越好，没有「早上八点半播报」那种仪式感需求。
         if conf.anirss_enabled and conf.anirss_sync_interval_minutes > 0:
@@ -153,7 +190,7 @@ class Scheduler:
                 self._next_anirss = now + timedelta(
                     minutes=max(1, conf.anirss_sync_interval_minutes)
                 )
-                await self.run_anirss()
+                self._launch("anirss", self.run_anirss)
         elif self._next_anirss is not None:
             self._next_anirss = None
         await self._maybe_prune()
@@ -199,7 +236,7 @@ class Scheduler:
         if not sessions:
             deps.activity.warn("push", "每日播报没有目标会话，已跳过")
             return 0
-        day = weekday or datetime.now().isoweekday()
+        day = weekday or datetime.now(CST).isoweekday()
         sent = 0
         # 卡片按会话主题渲染，所以逐个会话生成；同一主题的结果会命中渲染缓存。
         for session in sessions:
@@ -241,47 +278,10 @@ class Scheduler:
             self._errors += 1
             deps.activity.error("rss", f"轮询失败：{error}")
             return 0
-        if not results:
-            return 0
-        sent = 0
-        for session, notification in results:
-            if await self._notifier.send(notification, session):
-                sent += 1
-            # 回填放在投递之后：字幕组发了新集，说明这一集确实存在，进度理应跟上。
-            # 只在投递成功后做，是为了让「进度动了」和「用户收到通知」保持一致 ——
-            # 否则进度悄悄往前跳，用户会以为自己漏看了一条播报。
-            await self._backfill(session, notification)
-        deps.activity.info("rss", f"轮询产出 {len(results)} 条更新，投递成功 {sent} 条")
+        sent = await drain(deps, self._notifier, owner=umo, channel="rss", force=force)
+        deps.activity.info("rss", f"新任务 {len(results)} 条，含重试投递成功 {sent} 条")
         return sent
 
-    async def _backfill(self, session: str, notification: Notification) -> None:
-        """RSS 更新顺手把追番进度推到这一集。
-
-        「targets」 只给这一条通知实际投递到的会话：订阅是按会话建的，
-        A 群订的番不该把 B 群的进度也一起推动。
-        """
-
-        deps = self._deps
-        if not deps.conf.rss_auto_progress or self._watchlist is None:
-            return
-        try:
-            episode = int(notification.payload.get("episode") or 0)
-        except (TypeError, ValueError):
-            return
-        if episode <= 0:
-            return
-        await backfill_progress(
-            deps,
-            self._watchlist,
-            title=notification.title,
-            episode=episode,
-            targets=(session,),
-            channel="rss",
-        )
-
-    # ------------------------------------------------------------------
-    # ani-rss 同步
-    # ------------------------------------------------------------------
     async def run_anirss(self, *, force: bool = False) -> dict[str, object]:
         """跑一轮 ani-rss 同步。异常一律吞掉：本地下载器不在线是常态。"""
 
@@ -333,6 +333,10 @@ class Scheduler:
         conf = self._deps.conf
         return {
             "running": "运行中" if self.running else "未启动",
+            "next_watch": self._next_watch.strftime("%H:%M")
+            if self._next_watch and conf.watch_updates_enabled
+            else "",
+            "jobs": [key for key, task in self._jobs.items() if not task.done()],
             "next_rss": self._next_rss.strftime("%H:%M") if self._next_rss else "",
             "next_anirss": self._next_anirss.strftime("%H:%M") if self._next_anirss else "",
             "next_push": self._next_push(),
@@ -350,7 +354,7 @@ class Scheduler:
         conf = self._deps.conf
         if not conf.push_enabled or not conf.push_times:
             return ""
-        now = datetime.now()
+        now = datetime.now(CST)
         best: datetime | None = None
         for slot in conf.push_times:
             hour, _, minute = slot.partition(":")

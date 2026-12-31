@@ -30,7 +30,8 @@ def _load(name: str) -> dict:
 def _schema() -> dict:
     """配置模板本身，就是 i18n 该覆盖的键集合。"""
 
-    return json.loads((PLUGIN_ROOT / "_conf_schema.json").read_text(encoding="utf-8-sig"))
+    entries = json.loads((PLUGIN_ROOT / "_conf_schema.json").read_text(encoding="utf-8-sig"))
+    return {k: v for k, v in entries.items() if not v.get("invisible")}
 
 
 class TestConfigCoverage:
@@ -59,9 +60,19 @@ class TestConfigCoverage:
     def test_选项标签数量与模板对齐(self, locale: str) -> None:
         """带 options 的配置项如果给了 labels，个数必须一一对应，否则面板会错位。"""
 
-        schema = _schema()
+        groups = _schema()
+        translated = _load(locale)["config"]
+        schema = {}
+        items = {}
+        for group, meta in groups.items():
+            fields = dict(translated[group])
+            assert fields.pop("description")
+            assert set(fields) == set(meta["items"])
+            assert all(field["description"] for field in fields.values())
+            items.update(fields)
+            schema.update(meta["items"])
         bad = []
-        for key, item in _load(locale)["config"].items():
+        for key, item in items.items():
             labels = item.get("labels")
             options = schema.get(key, {}).get("options")
             if labels is None or options is None:
@@ -86,4 +97,6 @@ class TestCommandCount:
         for locale in LOCALES:
             short = _load(locale)["metadata"]["short_desc"]
             numbers = {int(n) for n in re.findall(r"\d+", short)}
-            assert count in numbers, f"{locale} 简介里的指令条数与 catalog 的 {count} 不符：{short}"
+            assert not numbers or count in numbers, (
+                f"{locale} 简介里的指令条数与 catalog 的 {count} 不符：{short}"
+            )

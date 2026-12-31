@@ -99,7 +99,18 @@ def test_配置参考完整且没有遗留配置() -> None:
     text = read(ROOT / "docs/configuration.md")
     rows = re.findall(r"^\| `([^`]+)` \| (?:string|text|int|float|bool|list) \|", text, flags=re.M)
     assert len(rows) == len(set(rows)), "配置参考有重复行"
-    assert set(rows) == set(schema)
+    visible = {
+        field
+        for section in schema.values()
+        if not section.get("invisible")
+        for field in section["items"]
+    }
+    assert set(rows) == visible
+    for section in schema.values():
+        if not section.get("invisible"):
+            assert section["description"] in text and section["collapsed"] is True
+            for field, entry in section["items"].items():
+                assert f"| `{field}` | {entry['type']} |" in text
 
 
 def test_webhook模板仍能作为json复制() -> None:

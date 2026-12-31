@@ -8,8 +8,7 @@ WebUI 与卡片共用同一套配色 token，这样 Dashboard 截图和聊天里
 
     python astrbot_plugin_bangumi_nexus/scripts/build_theme_css.py
 
-之所以「生成」而不是手写 CSS：主题一共 6 套 × 28 个变量 = 168 行纯机械内容，
-手写必然和 Python 侧漂移。生成物提交进仓库，运行期不需要 Python 再算一遍。
+主题和变量以 Python 定义为准。生成物提交进仓库，运行期无需重新计算。
 """
 
 from __future__ import annotations
@@ -89,7 +88,7 @@ def render() -> str:
 def main() -> int:
     css = render()
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_text(css, encoding="utf-8")
+    OUTPUT.write_text(css, encoding="utf-8", newline="\n")
     print(f"wrote {OUTPUT.relative_to(PLUGIN_ROOT)} ({len(css.encode('utf-8'))} bytes)")
     print(f"themes: {', '.join(THEMES)}")
     return 0

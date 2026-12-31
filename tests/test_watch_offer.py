@@ -1,114 +1,91 @@
-"""「/追番」 顺手订阅：从「打印三条裸 URL」改成「回复序号」。
+"""追番不打开选源。订阅先保存全部源，只有发起人可在有效期内换成固定组。"""
 
-为什么单独锁这一组：上游 「astrbot_plugin_bangumi」 在加完追番之后，
-会把 Mikan / 动漫花园 / RSSHub 三条完整 RSS 地址原样打印出来，让用户自己
-复制粘贴到 「/sub」。实机表现是灾难：长 URL 在聊天窗里被折行、点不动，
-而且这段文字把整条回复顶过转图阈值，最后变成一张全是乱码般长链接的文字图。
-
-这里改成跟选源同一套序号流程 —— 提示文本里只有序号和源名，地址留在会话里。
-一旦有人把 「offer_from_match」 改回吐 URL，或者忘了开会话（用户回 1 没反应），
-下面的断言就会当场炸。
-"""
-
-from __future__ import annotations
+import asyncio
+from dataclasses import replace
 
 import pytest
 
-from nexus.config import NexusConfig
-from nexus.models import DataItem, MatchResult, SiteRef, Subject
-from nexus.services.picker import PickRegistry
-from nexus.services.subscriptions import SubscriptionService
+from nexus.models import MikanGroup, WatchItem
+from nexus.services.picker import PICK_NOTE
+from nexus.sources.mikan import feed_ids, parse_subject_id
 
 
-class _FakeDeps:
-    """只带 「conf」 和 「picker」 的极简依赖。
-
-    「offer_from_match」 全程不碰网络、不碰数据库，用真 「Deps」 反而要把
-    HTTP 池和 SQLite 都拉起来，测试会变慢且脆。
-    """
-
-    def __init__(self) -> None:
-        self.conf = NexusConfig()
-        self.picker = PickRegistry()
+async def test_follow_does_not_subscribe(flow):
+    reply, _ = await flow.watch.add(flow.a, "101")
+    assert "仅加入群追番" in reply.text
+    assert not await flow.db.list_subscriptions()
+    assert not flow.d.picker.get(flow.a)
+    assert len(await flow.db.list_watch(flow.a)) == 1
 
 
-@pytest.fixture
-def service() -> SubscriptionService:
-    return SubscriptionService(_FakeDeps())
-
-
-@pytest.fixture
-def match() -> MatchResult:
-    """带 bgm 条目 + bangumi-data 登记的完整匹配，三条源都能凑出来。"""
-
-    return MatchResult(
-        subject=Subject(
-            id=611077,
-            name="名探偵プリキュア！",
-            name_cn="名侦探光之美少女",
-            image="https://img/1.jpg",
-        ),
-        data_item=DataItem(
-            title="名探偵プリキュア！",
-            titles=("名探偵プリキュア！",),
-            sites=(SiteRef(site="mikan", id="3883"),),
-        ),
-        mikan_id="3883",
-        mikan_rss="https://mikanani.me/RSS/Bangumi?bangumiId=3883",
+async def test_follow_by_id_keeps_history(flow):
+    item = await flow.db.upsert_watch(
+        WatchItem(0, flow.a, 101, "旧译名", progress=7, note="原备注")
     )
+    await flow.watch.add(flow.a, "101")
+    assert (await flow.db.list_watch(flow.a)) == [item]
 
 
-class TestOfferFromMatch:
-    @pytest.mark.asyncio
-    async def test_提示里不出现裸_url(
-        self, service: SubscriptionService, match: MatchResult
-    ) -> None:
-        """这是整条改动的核心诉求：聊天里不该再出现可折行的长链接。"""
+@pytest.mark.parametrize("count", [0, 1, 2, 16])
+async def test_all_release_groups_are_opt_out(flow, count):
+    flow.h.mikan.groups.return_value = [MikanGroup(101 + i, f"压制 {i}") for i in range(count)]
+    reply = await flow.sub.add(flow.a, "101", sender="alice")
+    (sub,) = await flow.db.list_subscriptions(flow.a)
+    assert not await flow.db.list_watch(flow.a)
+    assert (sub.subject_id, feed_ids(sub.url)) == (101, ("80", ""))
+    assert "全部源" in reply.text
+    if count:
+        assert PICK_NOTE in reply.notes
+        session = flow.d.picker.get(flow.a, "alice")
+        assert len(session.options) == count
+        session.created_at -= 200
+        assert not flow.d.picker.resolve(flow.a, "1", "alice")
+        assert feed_ids((await flow.db.list_subscriptions(flow.a))[0].url) == ("80", "")
 
-        text = await service.offer_from_match("session:1", match)
-        assert "http" not in text
-        assert "1. " in text
 
-    @pytest.mark.asyncio
-    async def test_每个候选源都编了号(
-        self, service: SubscriptionService, match: MatchResult
-    ) -> None:
-        """序号必须从 1 连续排，否则用户回的数字对不上 「PickOption.index」。"""
+async def test_concurrent_senders_independent(flow):
+    await asyncio.gather(
+        flow.sub.add(flow.a, "甲 mikan:80", sender="A"),
+        flow.sub.add(flow.a, "乙 mikan:81", sender="B"),
+    )
+    picker = flow.d.picker
+    assert picker.resolve(flow.a, "1", "C") is None
+    assert picker.resolve(flow.b, "1", "A") is None
+    assert picker.resolve(flow.a, "1", "A")[0].name == "甲"
+    assert picker.resolve(flow.a, "1", "B")[0].name == "乙"
+    await flow.sub.choose(flow.a, 2, sender="A")
+    assert feed_ids((await flow.db.find_subscription(flow.a, "甲")).url) == ("80", "902")
+    assert feed_ids((await flow.db.find_subscription(flow.a, "乙")).url) == ("81", "")
 
-        text = await service.offer_from_match("session:1", match)
-        expected = len(service.suggest(match))
-        assert expected >= 2
-        for index in range(1, expected + 1):
-            assert f"{index}. " in text
 
-    @pytest.mark.asyncio
-    async def test_开了会话且能被数字回复命中(
-        self, service: SubscriptionService, match: MatchResult
-    ) -> None:
-        """光打印列表不开会话，是最容易漏的一步 —— 用户回 1 会毫无反应。"""
+async def test_two_cards_require_quote_or_code(flow):
+    await flow.sub.add(flow.a, "甲 mikan:80", sender="A")
+    session = flow.d.picker.get(flow.a, "A")
+    flow.d.picker.note_message(flow.a, "42", "A", session.code)
+    await flow.sub.add(flow.a, "乙 mikan:81", sender="A")
+    assert flow.d.picker.resolve(flow.a, "1", "A") is None
+    assert flow.d.picker.resolve(flow.a, "选源 " + session.code + " 1", "A")[0].name == "甲"
+    assert flow.d.picker.resolve(flow.a, "2", "A", "42")[0].name == "甲"
 
-        await service.offer_from_match("session:1", match)
-        hit = service._deps.picker.resolve("session:1", "1")
-        assert hit is not None
-        session, option = hit
-        assert session.kind == "watch"
-        assert session.name == "名侦探光之美少女"
-        assert session.subject_id == 611077
-        assert option.url.startswith("http")
 
-    @pytest.mark.asyncio
-    async def test_没有可用源时不开会话(self, service: SubscriptionService) -> None:
-        """空匹配下必须返回空串：否则卡片后面会跟一行「回复序号」的假提示。"""
+@pytest.mark.parametrize("op", ["unsubscribe", "pause", "change"])
+async def test_stale_card_cannot_restore_or_overwrite(flow, op):
+    await flow.sub.add(flow.a, "101", sender="A")
+    (sub,) = await flow.db.list_subscriptions(flow.a)
+    if op == "unsubscribe":
+        await flow.db.delete_subscription(sub.id)
+    elif op == "pause":
+        await flow.db.set_subscription_state(sub.id, enabled=False)
+    else:
+        await flow.db.add_subscription(replace(sub, url="https://example.org/new"))
+    before = await flow.db.list_subscriptions()
+    assert "未覆盖" in (await flow.sub.choose(flow.a, 1, sender="A")).text
+    assert await flow.db.list_subscriptions() == before
 
-        text = await service.offer_from_match("session:2", MatchResult())
-        assert text == ""
-        assert service._deps.picker.get("session:2") is None
 
-    @pytest.mark.asyncio
-    async def test_提示里给出手动挑字幕组的出路(
-        self, service: SubscriptionService, match: MatchResult
-    ) -> None:
-        """三条源都是「整番混流」，想只订一个组得走 「/sub」，这条出路必须写明。"""
-
-        text = await service.offer_from_match("session:1", match)
-        assert "/sub 名侦探光之美少女" in text
+async def test_mikan_conflict_does_not_write(flow):
+    flow.h.mikan.subject_id.return_value = 222
+    reply = await flow.sub.add(flow.a, "101", sender="A")
+    assert "核对" in reply.text and not await flow.db.list_subscriptions()
+    assert parse_subject_id('<a href="https://bgm.tv/subject/222">主页</a>') == 222
+    assert parse_subject_id("https://bgm.tv/subject/222 https://bangumi.tv/subject/333") == 0

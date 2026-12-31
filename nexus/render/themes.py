@@ -411,8 +411,111 @@ SUNSET = Theme(
     keywords=("warm", "sunset", "dark"),
 )
 
+FOLIO = Theme(
+    key="folio",
+    name="书影",
+    tagline="象牙纸、朱印与双栏番剧目录",
+    mode="light",
+    palette=Palette(
+        canvas_from="#dfd8c8",
+        canvas_to="#c2bcae",
+        canvas_mid="#e8e2d3",
+        surface="#fffdf5",
+        surface_alt="#f5f0e3",
+        border="#cdc4ae",
+        border_strong="#817761",
+        text="#193c32",
+        muted="#48574e",
+        faint="#6a695b",
+        accent="#a53b24",
+        accent_alt="#25624f",
+        accent_ink="#fff9ed",
+        chip="#e9e6d5",
+        chip_text="#2e4637",
+        code="#e8eade",
+        code_text="#174332",
+    ),
+    canvas_css="linear-gradient(132deg,#dfd8c8,#e8e2d3 54%,#c2bcae)",
+    surface_css="linear-gradient(95deg,#faf6e9,#fffdf5 8%,#fffdf5)",
+    hero_css="#fffdf5",
+    heading_font=SERIF_STACK,
+    heading_spacing=".035em",
+    radius=3,
+    shadow="0 12px 25px -11px #49372248",
+    accent_shadow="none",
+    keywords=("书影", "杂志", "刊物"),
+)
+
+CINEMA = Theme(
+    key="cinema",
+    name="银幕",
+    tagline="宽银幕、电影票根与海报墙",
+    mode="dark",
+    palette=Palette(
+        canvas_from="#20191c",
+        canvas_to="#100e16",
+        canvas_mid="#30212a",
+        surface="#19161f",
+        surface_alt="#2b242d",
+        border="#58424b",
+        border_strong="#bd8a65",
+        text="#fff2d9",
+        muted="#decaba",
+        faint="#b69f98",
+        accent="#ffcf83",
+        accent_alt="#f07e84",
+        accent_ink="#251924",
+        chip="#402832",
+        chip_text="#ffdbb2",
+        code="#3c2b2b",
+        code_text="#ffdc9c",
+    ),
+    canvas_css="radial-gradient(ellipse at 50% 0%,#532d39 0%,#231822 48%,#110f18 100%)",
+    surface_css="linear-gradient(155deg,#211923,#16141d 75%)",
+    hero_css="radial-gradient(ellipse at 50% -20%,#814044,#381e2a 67%,#241a25)",
+    radius=12,
+    shadow="0 16px 32px -12px #080711b0",
+    accent_shadow="0 4px 12px #100a1640",
+    keywords=("银幕", "剧场", "影院"),
+)
+
+TRANSIT = Theme(
+    key="transit",
+    name="站台",
+    tagline="靛蓝站牌、橙色路标与放送时刻表",
+    mode="light",
+    palette=Palette(
+        canvas_from="#e7ecf4",
+        canvas_to="#ccd7e9",
+        canvas_mid="#f4f6fa",
+        surface="#ffffff",
+        surface_alt="#f0f5fb",
+        border="#c5d2e3",
+        border_strong="#3b5b99",
+        text="#142a4a",
+        muted="#415675",
+        faint="#536a8b",
+        accent="#1849a4",
+        accent_alt="#e06624",
+        accent_ink="#ffffff",
+        chip="#e5edff",
+        chip_text="#173d84",
+        code="#e5edf8",
+        code_text="#153d80",
+    ),
+    canvas_css="linear-gradient(150deg,#e7ecf4,#f4f6fa 50%,#ccd7e9)",
+    surface_css="#ffffff",
+    hero_css="linear-gradient(106deg,#102d68,#1849a4)",
+    heading_spacing=".01em",
+    radius=10,
+    shadow="0 9px 24px -14px #15305c45",
+    accent_shadow="none",
+    keywords=("站台", "时刻表", "列车"),
+)
+
 THEMES: dict[str, Theme] = {
-    theme.key: theme for theme in (MIDNIGHT, AURORA, SAKURA, BLUEPRINT, PAPER, SUNSET)
+    theme.key: theme
+    for theme in (MIDNIGHT, AURORA, SAKURA, BLUEPRINT, PAPER, SUNSET, FOLIO, CINEMA, TRANSIT)
 }
 DEFAULT_THEME = "midnight"
 

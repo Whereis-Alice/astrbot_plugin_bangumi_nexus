@@ -180,10 +180,18 @@ class Matcher:
     async def by_title(self, title: str, *, include_moegirl: bool = False) -> MatchResult:
         """只有标题时的入口：先去 Bangumi 搜一条，再走 enrich。"""
 
-        subjects = await self._hub.bangumi.search(title, limit=1)
-        return await self.enrich(
-            subjects[0] if subjects else None, title=title, include_moegirl=include_moegirl
-        )
+        from .search import RESOLVE_CANDIDATES, pick_by_season
+
+        if title.strip().isdecimal():
+            picked = await self._hub.bangumi.subject(int(title))
+            return (
+                await self.enrich(picked, include_moegirl=include_moegirl)
+                if picked
+                else MatchResult()
+            )
+        subjects = await self._hub.bangumi.search(title, limit=RESOLVE_CANDIDATES)
+        picked = pick_by_season(title, subjects)
+        return await self.enrich(picked, title=title, include_moegirl=include_moegirl)
 
     # -- 派生展示信息 -------------------------------------------------------
 
